@@ -1,0 +1,869 @@
+"""OpenGateway media providers for Hermes Agent.
+
+Registers four native provider implementations under ``name = "opengateway"``:
+- TTS (``POST /v1/audio/speech``)
+- STT (``POST /v1/audio/transcriptions``)
+- Image generation & editing (``POST /v1/images/generations`` / ``edits``)
+- Video generation (``POST /v1/videos`` → poll → ``/content``)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from typing import Any, Iterator, Optional
+
+import httpx
+
+if __package__:
+    from .client import (
+        DEFAULT_TIMEOUT,
+        auth_headers,
+        extract_error_message,
+        get_secret_value,
+        load_media_bytes,
+        load_section,
+        load_top_config,
+        models_for_endpoint,
+        resolve_endpoint,
+    )
+else:
+    from client import (
+        DEFAULT_TIMEOUT,
+        auth_headers,
+        extract_error_message,
+        get_secret_value,
+        load_media_bytes,
+        load_section,
+        load_top_config,
+        models_for_endpoint,
+        resolve_endpoint,
+    )
+
+logger = logging.getLogger(__name__)
+
+PROVIDER_NAME = "opengateway"
+PROVIDER_DISPLAY = "OpenGateway"
+
+# --- Optional Hermes ABC imports (guard for version compatibility) ---
+try:
+    from agent.tts_provider import TTSProvider
+
+    _HAS_TTS = True
+except ImportError:
+    TTSProvider = object  # type: ignore[assignment,misc]
+    _HAS_TTS = False
+
+try:
+    from agent.transcription_provider import TranscriptionProvider
+
+    _HAS_TRANSCRIPTION = True
+except ImportError:
+    TranscriptionProvider = object  # type: ignore[assignment,misc]
+    _HAS_TRANSCRIPTION = False
+
+try:
+    from agent.image_gen_provider import (
+        DEFAULT_ASPECT_RATIO as IMAGE_DEFAULT_ASPECT_RATIO,
+        ImageGenProvider,
+        error_response as image_error_response,
+        normalize_reference_images,
+        resolve_aspect_ratio,
+        save_b64_image,
+        save_url_image,
+        success_response as image_success_response,
+    )
+
+    _HAS_IMAGE_GEN = True
+except ImportError:
+    ImageGenProvider = object  # type: ignore[assignment,misc]
+    IMAGE_DEFAULT_ASPECT_RATIO = "landscape"
+    _HAS_IMAGE_GEN = False
+
+try:
+    from agent.video_gen_provider import (
+        VideoGenProvider,
+        error_response as video_error_response,
+        save_bytes_video,
+        save_url_video,
+        success_response as video_success_response,
+    )
+
+    _HAS_VIDEO_GEN = True
+except ImportError:
+    VideoGenProvider = object  # type: ignore[assignment,misc]
+    _HAS_VIDEO_GEN = False
+
+
+# --- Constants & Fallback Catalogs ---
+DEFAULT_TTS_MODEL = "sionic-ai/qwen3-tts-1.7b"
+DEFAULT_TTS_VOICE = "ryan"
+DEFAULT_TTS_LANGUAGE = "Auto"
+TTS_VOICES = (
+    "aiden",
+    "dylan",
+    "eric",
+    "ono_anna",
+    "ryan",
+    "serena",
+    "sohee",
+    "uncle_fu",
+    "vivian",
+)
+TTS_FORMATS = {"mp3": "mp3", "wav": "wav", "ogg": "opus", "opus": "opus", "flac": "flac"}
+
+DEFAULT_STT_MODEL = "sionic-ai/qwen3-asr-1.7b"
+
+DEFAULT_IMAGE_MODEL = "sionic-ai/flux-3-image-klein"
+_IMAGE_ASPECT_SIZES = {
+    "landscape": "1536x1024",
+    "square": "1024x1024",
+    "portrait": "1024x1536",
+}
+_IMAGE_SIZE_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
+_MAX_IMAGE_REFS = 16
+_FALLBACK_IMAGE_MODELS: list[dict[str, Any]] = [
+    {"id": "sionic-ai/flux-3-image-klein", "display": "flux-3-image-klein", "price": "free"},
+    {"id": "sionic-ai/sensenova-u1.6", "display": "sensenova-u1.6", "price": "free"},
+    {"id": "openai/gpt-image-2.6-flare", "display": "gpt-image-2.6-flare"},
+    {"id": "openai/gpt-image-2.6-sunburst", "display": "gpt-image-2.6-sunburst"},
+    {"id": "openai/gpt-image-2.5-flare", "display": "gpt-image-2.5-flare"},
+    {"id": "openai/gpt-image-2.5-sunburst", "display": "gpt-image-2.5-sunburst"},
+    {"id": "openai/gpt-image-2", "display": "gpt-image-2"},
+    {"id": "google/gemini-3.1-flash-image", "display": "gemini-3.1-flash-image"},
+    {"id": "google/gemini-3-pro-image", "display": "gemini-3-pro-image"},
+    {"id": "google/gemini-2.5-flash-image", "display": "gemini-2.5-flash-image"},
+    {"id": "minimax/MiniMax-H3-Image", "display": "MiniMax-H3-Image"},
+]
+
+DEFAULT_VIDEO_MODEL = "minimax/MiniMax-H3"
+_FALLBACK_VIDEO_MODELS: list[dict[str, Any]] = [
+    {
+        "id": DEFAULT_VIDEO_MODEL,
+        "display": "MiniMax H3",
+        "price": "$0.038–$0.13/s",
+        "modalities": ["text", "image"],
+    }
+]
+_VIDEO_ASPECT_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+_VIDEO_RESOLUTIONS = ("480p", "768p", "1080p", "2K")
+# Exact integer ratio dimensions matching OpenGateway's supported aspect ratios.
+_VIDEO_SIZE_TABLE: dict[tuple[str, str], str] = {
+    ("16:9", "480p"): "832x468",
+    ("16:9", "768p"): "1344x756",
+    ("16:9", "1080p"): "1920x1080",
+    ("16:9", "2K"): "2560x1440",
+    ("9:16", "480p"): "468x832",
+    ("9:16", "768p"): "756x1344",
+    ("9:16", "1080p"): "1080x1920",
+    ("9:16", "2K"): "1440x2560",
+    ("1:1", "480p"): "480x480",
+    ("1:1", "768p"): "768x768",
+    ("1:1", "1080p"): "1080x1080",
+    ("1:1", "2K"): "1440x1440",
+    ("4:3", "480p"): "640x480",
+    ("4:3", "768p"): "1024x768",
+    ("4:3", "1080p"): "1440x1080",
+    ("4:3", "2K"): "1920x1440",
+    ("3:4", "480p"): "480x640",
+    ("3:4", "768p"): "768x1024",
+    ("3:4", "1080p"): "1080x1440",
+    ("3:4", "2K"): "1440x1920",
+    ("21:9", "480p"): "1120x480",
+    ("21:9", "768p"): "1792x768",
+    ("21:9", "1080p"): "2520x1080",
+    ("21:9", "2K"): "3360x1440",
+}
+_RESOLUTION_HEIGHT = {"480p": 480, "720p": 720, "768p": 768, "1080p": 1080, "2K": 1440}
+_VIDEO_TERMINAL_OK = frozenset({"completed", "succeeded"})
+_VIDEO_TERMINAL_ERR = frozenset({"failed", "cancelled", "canceled", "expired"})
+_VIDEO_POLL_INITIAL_S = 5.0
+_VIDEO_POLL_MAX_S = 10.0
+_VIDEO_POLL_DEADLINE_S = 600.0
+_VIDEO_HTTP_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
+
+
+def _allowlist_hint(model: str, code: str, message: str) -> str:
+    if code == "model_access_denied":
+        return (
+            f"Model '{model}' is not enabled for this OpenGateway API key ({message}). "
+            "Add it to the key's model allowlist in https://opengateway.ai console."
+        )
+    return message
+
+
+def _guard_local_read(path: str) -> None:
+    try:
+        from agent.file_safety import raise_if_read_blocked
+
+        raise_if_read_blocked(path)
+    except ImportError:
+        return
+
+
+def _resolve_video_resolution(value: Optional[str]) -> str:
+    raw = str(value or "768p").strip()
+    low = raw.lower()
+    if low == "2k":
+        return "2K"
+    if low in _VIDEO_RESOLUTIONS:
+        return low
+    target = _RESOLUTION_HEIGHT.get(raw) or _RESOLUTION_HEIGHT.get(low)
+    if target is None:
+        return "768p"
+    return min(_VIDEO_RESOLUTIONS, key=lambda r: abs(_RESOLUTION_HEIGHT[r] - target))
+
+
+def _resolve_video_size(aspect_ratio: Optional[str], resolution: Optional[str]) -> tuple[str, str, str]:
+    ar = str(aspect_ratio or "16:9").strip()
+    if ar not in _VIDEO_ASPECT_RATIOS:
+        ar = "16:9"
+    res = _resolve_video_resolution(resolution)
+    return ar, res, _VIDEO_SIZE_TABLE[(ar, res)]
+
+
+# ---------------------------------------------------------------------------
+# TTS Provider (drop-in replacement for opengateway-tts)
+# ---------------------------------------------------------------------------
+class OpenGatewayTTSProvider(TTSProvider):
+    """OpenGateway TTS backend sending ``language`` instead of ``lang_code``."""
+
+    streams_pcm = True
+    stream_sample_rate = 24000
+    voice_compatible = True
+
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
+    @property
+    def display_name(self) -> str:
+        return PROVIDER_DISPLAY
+
+    def is_available(self) -> bool:
+        return bool(resolve_endpoint()[1])
+
+    def list_voices(self) -> list[dict[str, Any]]:
+        return [{"id": v, "display": v} for v in TTS_VOICES]
+
+    def default_voice(self) -> Optional[str]:
+        return DEFAULT_TTS_VOICE
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return models_for_endpoint(
+            "audio_speech",
+            [{"id": DEFAULT_TTS_MODEL, "display": "Qwen3 TTS 1.7B"}],
+        )
+
+    def default_model(self) -> Optional[str]:
+        return DEFAULT_TTS_MODEL
+
+    def _build_request(
+        self,
+        text: str,
+        voice: Optional[str],
+        model: Optional[str],
+        speed: Optional[float],
+        response_format: str,
+    ) -> dict[str, Any]:
+        base_url, key = resolve_endpoint()
+        if not key:
+            raise RuntimeError(
+                "No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway"
+            )
+        cfg = load_section("tts")
+        body: dict[str, Any] = {
+            "model": str(cfg.get("model") or model or DEFAULT_TTS_MODEL).strip(),
+            "voice": str(cfg.get("voice") or voice or DEFAULT_TTS_VOICE).strip(),
+            "language": str(cfg.get("language") or DEFAULT_TTS_LANGUAGE).strip(),
+            "input": text,
+            "response_format": response_format,
+        }
+        if speed and speed != 1.0:
+            body["speed"] = speed
+        return {
+            "method": "POST",
+            "url": f"{base_url}/audio/speech",
+            "json": body,
+            "headers": auth_headers(key),
+            "timeout": DEFAULT_TIMEOUT,
+        }
+
+    @staticmethod
+    def _check_response(response: httpx.Response, model: str) -> None:
+        if response.status_code != 200:
+            code, msg = extract_error_message(response)
+            raise RuntimeError(
+                f"OpenGateway TTS HTTP {response.status_code}: {_allowlist_hint(model, code, msg)}"
+            )
+
+    def synthesize(
+        self,
+        text: str,
+        output_path: str,
+        *,
+        voice: Optional[str] = None,
+        model: Optional[str] = None,
+        speed: Optional[float] = None,
+        format: str = "mp3",
+        **extra: Any,
+    ) -> str:
+        ext = output_path.rsplit(".", 1)[-1].lower() if "." in output_path else format.lower()
+        fmt = TTS_FORMATS.get(ext, TTS_FORMATS.get(format.lower(), "mp3"))
+        req = self._build_request(text, voice, model, speed, fmt)
+        response = httpx.request(**req)
+        self._check_response(response, str(req["json"]["model"]))
+        if not response.content:
+            raise RuntimeError("OpenGateway TTS returned no audio")
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(output_path, "wb") as fh:
+            fh.write(response.content)
+        return output_path
+
+    def stream(
+        self,
+        text: str,
+        *,
+        voice: Optional[str] = None,
+        model: Optional[str] = None,
+        format: str = "pcm",
+        speed: Optional[float] = None,
+        **extra: Any,
+    ) -> Iterator[bytes]:
+        req = self._build_request(text, voice, model, speed, format)
+        with httpx.stream(**req) as response:
+            self._check_response(response, str(req["json"]["model"]))
+            yield from response.iter_bytes()
+
+
+# ---------------------------------------------------------------------------
+# STT Provider (POST /v1/audio/transcriptions)
+# ---------------------------------------------------------------------------
+class OpenGatewayTranscriptionProvider(TranscriptionProvider):
+    """OpenGateway speech-to-text provider using ``sionic-ai/qwen3-asr-1.7b``."""
+
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
+    @property
+    def display_name(self) -> str:
+        return PROVIDER_DISPLAY
+
+    def is_available(self) -> bool:
+        return bool(resolve_endpoint()[1])
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return models_for_endpoint(
+            "audio_transcriptions",
+            [{"id": DEFAULT_STT_MODEL, "display": "Qwen3 ASR 1.7B"}],
+        )
+
+    def default_model(self) -> Optional[str]:
+        return DEFAULT_STT_MODEL
+
+    def transcribe(
+        self,
+        file_path: str,
+        *,
+        model: Optional[str] = None,
+        language: Optional[str] = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        base_url, key = resolve_endpoint()
+        if not key:
+            return {
+                "success": False,
+                "transcript": "",
+                "provider": PROVIDER_NAME,
+                "error": "No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway",
+            }
+        try:
+            _guard_local_read(file_path)
+            if not os.path.isfile(file_path):
+                return {
+                    "success": False,
+                    "transcript": "",
+                    "provider": PROVIDER_NAME,
+                    "error": f"Audio file not found: {file_path}",
+                }
+            cfg = load_section("stt")
+            top_stt = load_top_config("stt")
+            chosen_model = str(model or cfg.get("model") or DEFAULT_STT_MODEL).strip()
+            chosen_lang = str(
+                language if language is not None else (cfg.get("language") or top_stt.get("language") or "")
+            ).strip()
+            chosen_prompt = str(extra.get("prompt") or cfg.get("prompt") or "").strip()
+
+            data: dict[str, str] = {"model": chosen_model}
+            if chosen_lang:
+                data["language"] = chosen_lang
+            if chosen_prompt:
+                data["prompt"] = chosen_prompt
+
+            raw, fname, mime = load_media_bytes(file_path, max_bytes=100 * 1024 * 1024)
+            response = httpx.post(
+                f"{base_url}/audio/transcriptions",
+                headers=auth_headers(key),
+                data=data,
+                files={"file": (fname, raw, mime)},
+                timeout=DEFAULT_TIMEOUT,
+            )
+            if response.status_code != 200:
+                code, msg = extract_error_message(response)
+                return {
+                    "success": False,
+                    "transcript": "",
+                    "provider": PROVIDER_NAME,
+                    "error": f"OpenGateway STT HTTP {response.status_code}: {_allowlist_hint(chosen_model, code, msg)}",
+                }
+            payload = response.json()
+            transcript = str(payload.get("text") or "") if isinstance(payload, dict) else ""
+            return {
+                "success": True,
+                "transcript": transcript,
+                "provider": PROVIDER_NAME,
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "transcript": "",
+                "provider": PROVIDER_NAME,
+                "error": f"OpenGateway STT failed: {exc}",
+            }
+
+
+# ---------------------------------------------------------------------------
+# Image Generation & Editing Provider
+# ---------------------------------------------------------------------------
+class OpenGatewayImageGenProvider(ImageGenProvider):
+    """OpenGateway image generation and editing across all active gateway models."""
+
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
+    @property
+    def display_name(self) -> str:
+        return PROVIDER_DISPLAY
+
+    def is_available(self) -> bool:
+        return bool(resolve_endpoint()[1])
+
+    def capabilities(self) -> dict[str, Any]:
+        return {"modalities": ["text", "image"], "max_reference_images": _MAX_IMAGE_REFS}
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return models_for_endpoint("images_generations", _FALLBACK_IMAGE_MODELS)
+
+    def default_model(self) -> Optional[str]:
+        env_model = get_secret_value("OPENGATEWAY_IMAGE_MODEL")
+        if env_model:
+            return env_model
+        cfg = load_section("image_gen")
+        cfg_model = str(cfg.get("model") or "").strip()
+        if cfg_model:
+            return cfg_model
+        top_model = str(load_top_config("image_gen").get("model") or "").strip()
+        if top_model:
+            return top_model
+        models = self.list_models()
+        ids = [str(m.get("id") or "") for m in models if m.get("id")]
+        if DEFAULT_IMAGE_MODEL in ids:
+            return DEFAULT_IMAGE_MODEL
+        return ids[0] if ids else DEFAULT_IMAGE_MODEL
+
+    def _resolve_model(self, requested: Optional[str]) -> str:
+        explicit = str(requested or "").strip()
+        if explicit:
+            return explicit
+        return self.default_model() or DEFAULT_IMAGE_MODEL
+
+    def generate(
+        self,
+        prompt: str,
+        aspect_ratio: str = IMAGE_DEFAULT_ASPECT_RATIO,
+        *,
+        image_url: Optional[str] = None,
+        reference_image_urls: Optional[list[str]] = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        aspect = resolve_aspect_ratio(aspect_ratio)
+        clean_prompt = (prompt or "").strip()
+        model = self._resolve_model(kwargs.get("model"))
+        if not clean_prompt:
+            return image_error_response(
+                error="prompt must not be blank",
+                error_type="invalid_request",
+                provider=PROVIDER_NAME,
+                model=model,
+                prompt=clean_prompt,
+                aspect_ratio=aspect,
+            )
+
+        base_url, key = resolve_endpoint()
+        if not key:
+            return image_error_response(
+                error="No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway",
+                error_type="missing_api_key",
+                provider=PROVIDER_NAME,
+                model=model,
+                prompt=clean_prompt,
+                aspect_ratio=aspect,
+            )
+
+        raw_size = str(kwargs.get("size") or "").strip()
+        size = raw_size if _IMAGE_SIZE_RE.match(raw_size) else _IMAGE_ASPECT_SIZES.get(aspect, "1536x1024")
+        cfg = load_section("image_gen")
+        quality = str(kwargs.get("quality") or cfg.get("quality") or "").strip()
+        output_format = str(kwargs.get("output_format") or cfg.get("output_format") or "").strip()
+
+        sources: list[str] = []
+        if isinstance(image_url, str) and image_url.strip():
+            sources.append(image_url.strip())
+        extra_refs = normalize_reference_images(reference_image_urls)
+        if extra_refs:
+            sources.extend(extra_refs)
+        sources = sources[:_MAX_IMAGE_REFS]
+        modality = "image" if sources else "text"
+
+        try:
+            if sources:
+                data: dict[str, str] = {"model": model, "prompt": clean_prompt, "size": size}
+                if quality:
+                    data["quality"] = quality
+                if output_format:
+                    data["output_format"] = output_format
+                files: list[tuple[str, tuple[str, bytes, str]]] = []
+                for ref in sources:
+                    raw, fname, mime = load_media_bytes(ref)
+                    files.append(("image", (fname, raw, mime)))
+                response = httpx.post(
+                    f"{base_url}/images/edits",
+                    headers=auth_headers(key),
+                    data=data,
+                    files=files,
+                    timeout=DEFAULT_TIMEOUT,
+                )
+            else:
+                body: dict[str, Any] = {"model": model, "prompt": clean_prompt, "size": size}
+                if quality:
+                    body["quality"] = quality
+                if output_format:
+                    body["output_format"] = output_format
+                response = httpx.post(
+                    f"{base_url}/images/generations",
+                    headers=auth_headers(key),
+                    json=body,
+                    timeout=DEFAULT_TIMEOUT,
+                )
+
+            if response.status_code != 200:
+                code, msg = extract_error_message(response)
+                return image_error_response(
+                    error=f"OpenGateway image HTTP {response.status_code}: {_allowlist_hint(model, code, msg)}",
+                    error_type=code or f"http_{response.status_code}",
+                    provider=PROVIDER_NAME,
+                    model=model,
+                    prompt=clean_prompt,
+                    aspect_ratio=aspect,
+                )
+
+            payload = response.json()
+            items = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                return image_error_response(
+                    error="OpenGateway image response contained no image data",
+                    error_type="empty_response",
+                    provider=PROVIDER_NAME,
+                    model=model,
+                    prompt=clean_prompt,
+                    aspect_ratio=aspect,
+                )
+
+            first = items[0]
+            out_ext = str(payload.get("output_format") or output_format or "png").strip().lower() or "png"
+            if first.get("b64_json"):
+                saved_path = save_b64_image(str(first["b64_json"]), prefix="opengateway", extension=out_ext)
+            elif first.get("url"):
+                saved_path = save_url_image(str(first["url"]), prefix="opengateway")
+            else:
+                return image_error_response(
+                    error="OpenGateway image response lacked both b64_json and url",
+                    error_type="empty_response",
+                    provider=PROVIDER_NAME,
+                    model=model,
+                    prompt=clean_prompt,
+                    aspect_ratio=aspect,
+                )
+
+            extra_meta: dict[str, Any] = {"size": str(payload.get("size") or size)}
+            if first.get("revised_prompt"):
+                extra_meta["revised_prompt"] = str(first["revised_prompt"])
+            if isinstance(payload.get("usage"), dict):
+                extra_meta["usage"] = payload["usage"]
+            return image_success_response(
+                image=str(saved_path),
+                model=model,
+                prompt=clean_prompt,
+                aspect_ratio=aspect,
+                provider=PROVIDER_NAME,
+                modality=modality,
+                extra=extra_meta,
+            )
+        except Exception as exc:
+            return image_error_response(
+                error=f"OpenGateway image generation failed: {exc}",
+                error_type="provider_error",
+                provider=PROVIDER_NAME,
+                model=model,
+                prompt=clean_prompt,
+                aspect_ratio=aspect,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Video Generation Provider (POST /v1/videos → poll → /content)
+# ---------------------------------------------------------------------------
+class OpenGatewayVideoGenProvider(VideoGenProvider):
+    """OpenGateway asynchronous video generation provider (``minimax/MiniMax-H3``)."""
+
+    _poll_initial_s = _VIDEO_POLL_INITIAL_S
+    _poll_max_s = _VIDEO_POLL_MAX_S
+    _poll_deadline_s = _VIDEO_POLL_DEADLINE_S
+
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
+    @property
+    def display_name(self) -> str:
+        return PROVIDER_DISPLAY
+
+    def is_available(self) -> bool:
+        return bool(resolve_endpoint()[1])
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "modalities": ["text", "image"],
+            "aspect_ratios": list(_VIDEO_ASPECT_RATIOS),
+            "resolutions": list(_VIDEO_RESOLUTIONS),
+            "min_duration": 4,
+            "max_duration": 15,
+            "supports_audio": False,
+            "supports_negative_prompt": False,
+            "supports_seed": False,
+            "supports_upscale": False,
+            "accepts_local_image_paths": True,
+        }
+
+    def list_models(self) -> list[dict[str, Any]]:
+        return models_for_endpoint("videos", _FALLBACK_VIDEO_MODELS)
+
+    def default_model(self) -> Optional[str]:
+        env_model = get_secret_value("OPENGATEWAY_VIDEO_MODEL")
+        if env_model:
+            return env_model
+        cfg = load_section("video_gen")
+        cfg_model = str(cfg.get("model") or "").strip()
+        if cfg_model:
+            return cfg_model
+        return DEFAULT_VIDEO_MODEL
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        model: Optional[str] = None,
+        image_url: Optional[str] = None,
+        reference_image_urls: Optional[list[str]] = None,
+        duration: Optional[int] = None,
+        aspect_ratio: str = "16:9",
+        resolution: str = "768p",
+        negative_prompt: Optional[str] = None,
+        audio: Optional[bool] = None,
+        seed: Optional[int] = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        chosen_model = str(model or self.default_model() or DEFAULT_VIDEO_MODEL).strip()
+        ar, res, size = _resolve_video_size(aspect_ratio, resolution)
+        if not clean_prompt:
+            return video_error_response(
+                error="prompt must be a non-empty string",
+                error_type="invalid_request",
+                provider=PROVIDER_NAME,
+                model=chosen_model,
+                prompt=clean_prompt,
+                aspect_ratio=ar,
+            )
+
+        base_url, key = resolve_endpoint()
+        if not key:
+            return video_error_response(
+                error="No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway",
+                error_type="missing_api_key",
+                provider=PROVIDER_NAME,
+                model=chosen_model,
+                prompt=clean_prompt,
+                aspect_ratio=ar,
+            )
+
+        try:
+            seconds = max(4, min(15, int(duration if duration is not None else 6)))
+        except (TypeError, ValueError):
+            seconds = 6
+
+        ref_image = (image_url or "").strip()
+        if not ref_image and reference_image_urls:
+            for item in reference_image_urls:
+                if isinstance(item, str) and item.strip():
+                    ref_image = item.strip()
+                    break
+        modality = "image" if ref_image else "text"
+
+        try:
+            headers = auth_headers(key)
+            if ref_image:
+                raw_img, fname, mime = load_media_bytes(ref_image)
+                submit_resp = httpx.post(
+                    f"{base_url}/videos",
+                    headers=headers,
+                    data={
+                        "model": chosen_model,
+                        "prompt": clean_prompt,
+                        "seconds": str(seconds),
+                        "size": size,
+                    },
+                    files={"input_reference": (fname, raw_img, mime)},
+                    timeout=_VIDEO_HTTP_TIMEOUT,
+                )
+            else:
+                submit_resp = httpx.post(
+                    f"{base_url}/videos",
+                    headers=headers,
+                    json={
+                        "model": chosen_model,
+                        "prompt": clean_prompt,
+                        "seconds": seconds,
+                        "size": size,
+                    },
+                    timeout=_VIDEO_HTTP_TIMEOUT,
+                )
+
+            if submit_resp.status_code not in (200, 201, 202):
+                code, msg = extract_error_message(submit_resp)
+                err_type = "model_access_denied" if code == "model_access_denied" else (code or f"http_{submit_resp.status_code}")
+                return video_error_response(
+                    error=f"OpenGateway video HTTP {submit_resp.status_code}: {_allowlist_hint(chosen_model, code, msg)}",
+                    error_type=err_type,
+                    provider=PROVIDER_NAME,
+                    model=chosen_model,
+                    prompt=clean_prompt,
+                    aspect_ratio=ar,
+                )
+
+            job = submit_resp.json()
+            if not isinstance(job, dict):
+                raise RuntimeError("OpenGateway /videos returned non-object JSON")
+            video_id = str(job.get("id") or "").strip()
+            status = str(job.get("status") or "").strip().lower()
+            if not video_id and not (job.get("url") or job.get("video_url")):
+                raise RuntimeError("OpenGateway /videos response did not include a job id")
+
+            deadline = time.monotonic() + self._poll_deadline_s
+            interval = self._poll_initial_s
+            while video_id and status not in _VIDEO_TERMINAL_OK and status not in _VIDEO_TERMINAL_ERR:
+                if time.monotonic() >= deadline:
+                    return video_error_response(
+                        error=f"OpenGateway video job '{video_id}' timed out after {int(self._poll_deadline_s)}s (last status: {status or 'unknown'})",
+                        error_type="timeout",
+                        provider=PROVIDER_NAME,
+                        model=chosen_model,
+                        prompt=clean_prompt,
+                        aspect_ratio=ar,
+                    )
+                time.sleep(interval)
+                interval = min(self._poll_max_s, interval * 1.25)
+                poll_resp = httpx.get(
+                    f"{base_url}/videos/{video_id}",
+                    headers=headers,
+                    timeout=DEFAULT_TIMEOUT,
+                )
+                if poll_resp.status_code != 200:
+                    code, msg = extract_error_message(poll_resp)
+                    return video_error_response(
+                        error=f"OpenGateway video poll HTTP {poll_resp.status_code}: {_allowlist_hint(chosen_model, code, msg)}",
+                        error_type=code or f"http_{poll_resp.status_code}",
+                        provider=PROVIDER_NAME,
+                        model=chosen_model,
+                        prompt=clean_prompt,
+                        aspect_ratio=ar,
+                    )
+                job = poll_resp.json()
+                status = str(job.get("status") or "").strip().lower()
+
+            if status in _VIDEO_TERMINAL_ERR:
+                err_obj = job.get("error")
+                err_msg = (
+                    str(err_obj.get("message") or err_obj)
+                    if isinstance(err_obj, dict)
+                    else str(err_obj or status)
+                )
+                return video_error_response(
+                    error=f"OpenGateway video job '{video_id}' {status}: {err_msg}",
+                    error_type=status,
+                    provider=PROVIDER_NAME,
+                    model=chosen_model,
+                    prompt=clean_prompt,
+                    aspect_ratio=ar,
+                )
+
+            # Download finished video via /content with bearer auth, falling back to URL field.
+            saved_path = None
+            if video_id:
+                content_resp = httpx.get(
+                    f"{base_url}/videos/{video_id}/content",
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=_VIDEO_HTTP_TIMEOUT,
+                )
+                if content_resp.status_code == 200 and content_resp.content:
+                    saved_path = save_bytes_video(content_resp.content, prefix="opengateway", extension="mp4")
+
+            if saved_path is None:
+                direct_url = str(job.get("url") or job.get("video_url") or "").strip()
+                if not direct_url:
+                    return video_error_response(
+                        error=f"OpenGateway video job '{video_id}' completed but no content was downloadable",
+                        error_type="empty_response",
+                        provider=PROVIDER_NAME,
+                        model=chosen_model,
+                        prompt=clean_prompt,
+                        aspect_ratio=ar,
+                    )
+                saved_path = save_url_video(direct_url, prefix="opengateway")
+
+            return video_success_response(
+                video=str(saved_path),
+                model=chosen_model,
+                prompt=clean_prompt,
+                modality=modality,
+                aspect_ratio=ar,
+                duration=seconds,
+                provider=PROVIDER_NAME,
+                extra={"id": video_id, "resolution": res, "size": size},
+            )
+        except Exception as exc:
+            return video_error_response(
+                error=f"OpenGateway video generation failed: {exc}",
+                error_type="provider_error",
+                provider=PROVIDER_NAME,
+                model=chosen_model,
+                prompt=clean_prompt,
+                aspect_ratio=ar,
+            )
