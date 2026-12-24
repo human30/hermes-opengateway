@@ -10,35 +10,45 @@ Registers four native provider implementations under ``name = "opengateway"``:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import time
 from typing import Any, Iterator, Optional
+from urllib.parse import urljoin
 
 import httpx
 
 if __package__:
     from .client import (
         DEFAULT_TIMEOUT,
+        allowlist_hint,
         auth_headers,
         extract_error_message,
+        get_cached_models,
         get_secret_value,
+        is_safe_remote_url,
         load_media_bytes,
         load_section,
         load_top_config,
         models_for_endpoint,
+        redact_url,
         resolve_endpoint,
     )
 else:
     from client import (
         DEFAULT_TIMEOUT,
+        allowlist_hint,
         auth_headers,
         extract_error_message,
+        get_cached_models,
         get_secret_value,
+        is_safe_remote_url,
         load_media_bytes,
         load_section,
         load_top_config,
         models_for_endpoint,
+        redact_url,
         resolve_endpoint,
     )
 
@@ -46,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 PROVIDER_NAME = "opengateway"
 PROVIDER_DISPLAY = "OpenGateway"
+SIGNUP_URL = "https://opengateway.ai/"
 
 # --- Optional Hermes ABC imports (guard for version compatibility) ---
 try:
@@ -183,15 +194,22 @@ _VIDEO_POLL_INITIAL_S = 5.0
 _VIDEO_POLL_MAX_S = 10.0
 _VIDEO_POLL_DEADLINE_S = 600.0
 _VIDEO_HTTP_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
-def _allowlist_hint(model: str, code: str, message: str) -> str:
-    if code == "model_access_denied":
-        return (
-            f"Model '{model}' is not enabled for this OpenGateway API key ({message}). "
-            "Add it to the key's model allowlist in https://opengateway.ai console."
-        )
-    return message
+def _setup_schema(tag: str) -> dict[str, Any]:
+    return {
+        "name": PROVIDER_DISPLAY,
+        "badge": "paid",
+        "tag": tag,
+        "env_vars": [
+            {
+                "key": "OPENGATEWAY_API_KEY",
+                "prompt": "OpenGateway API key",
+                "url": SIGNUP_URL,
+            }
+        ],
+    }
 
 
 def _guard_local_read(path: str) -> None:
@@ -245,6 +263,9 @@ class OpenGatewayTTSProvider(TTSProvider):
     def is_available(self) -> bool:
         return bool(resolve_endpoint()[1])
 
+    def get_setup_schema(self) -> dict[str, Any]:
+        return _setup_schema("Qwen3 TTS 1.7B with explicit language selection; uses OPENGATEWAY_API_KEY")
+
     def list_voices(self) -> list[dict[str, Any]]:
         return [{"id": v, "display": v} for v in TTS_VOICES]
 
@@ -271,18 +292,28 @@ class OpenGatewayTTSProvider(TTSProvider):
         base_url, key = resolve_endpoint()
         if not key:
             raise RuntimeError(
-                "No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway"
+                "No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY"
             )
         cfg = load_section("tts")
+        chosen_model = str(model or cfg.get("model") or DEFAULT_TTS_MODEL).strip()
+        chosen_voice = str(voice or cfg.get("voice") or DEFAULT_TTS_VOICE).strip()
+        chosen_lang = str(cfg.get("language") or DEFAULT_TTS_LANGUAGE).strip()
         body: dict[str, Any] = {
-            "model": str(cfg.get("model") or model or DEFAULT_TTS_MODEL).strip(),
-            "voice": str(cfg.get("voice") or voice or DEFAULT_TTS_VOICE).strip(),
-            "language": str(cfg.get("language") or DEFAULT_TTS_LANGUAGE).strip(),
+            "model": chosen_model,
+            "voice": chosen_voice,
+            "language": chosen_lang,
             "input": text,
             "response_format": response_format,
         }
-        if speed and speed != 1.0:
-            body["speed"] = speed
+        if speed is not None:
+            try:
+                spd = float(speed)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid TTS speed value: {speed!r}") from exc
+            if not math.isfinite(spd) or spd <= 0:
+                raise ValueError(f"TTS speed must be a finite positive number (got {speed!r})")
+            if spd != 1.0:
+                body["speed"] = spd
         return {
             "method": "POST",
             "url": f"{base_url}/audio/speech",
@@ -296,7 +327,7 @@ class OpenGatewayTTSProvider(TTSProvider):
         if response.status_code != 200:
             code, msg = extract_error_message(response)
             raise RuntimeError(
-                f"OpenGateway TTS HTTP {response.status_code}: {_allowlist_hint(model, code, msg)}"
+                f"OpenGateway TTS HTTP {response.status_code}: {allowlist_hint(model, code, msg)}"
             )
 
     def synthesize(
@@ -357,6 +388,9 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
     def is_available(self) -> bool:
         return bool(resolve_endpoint()[1])
 
+    def get_setup_schema(self) -> dict[str, Any]:
+        return _setup_schema("Qwen3 ASR 1.7B speech-to-text; uses OPENGATEWAY_API_KEY")
+
     def list_models(self) -> list[dict[str, Any]]:
         return models_for_endpoint(
             "audio_transcriptions",
@@ -380,7 +414,7 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
                 "success": False,
                 "transcript": "",
                 "provider": PROVIDER_NAME,
-                "error": "No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway",
+                "error": "No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY",
             }
         try:
             _guard_local_read(file_path)
@@ -419,7 +453,7 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
                     "success": False,
                     "transcript": "",
                     "provider": PROVIDER_NAME,
-                    "error": f"OpenGateway STT HTTP {response.status_code}: {_allowlist_hint(chosen_model, code, msg)}",
+                    "error": f"OpenGateway STT HTTP {response.status_code}: {allowlist_hint(chosen_model, code, msg)}",
                 }
             payload = response.json()
             transcript = str(payload.get("text") or "") if isinstance(payload, dict) else ""
@@ -454,6 +488,11 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
     def is_available(self) -> bool:
         return bool(resolve_endpoint()[1])
 
+    def get_setup_schema(self) -> dict[str, Any]:
+        return _setup_schema(
+            "Flux, SenseNova, GPT Image, Gemini Image, MiniMax Image (generation & editing); uses OPENGATEWAY_API_KEY"
+        )
+
     def capabilities(self) -> dict[str, Any]:
         return {"modalities": ["text", "image"], "max_reference_images": _MAX_IMAGE_REFS}
 
@@ -471,11 +510,20 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
         top_model = str(load_top_config("image_gen").get("model") or "").strip()
         if top_model:
             return top_model
-        models = self.list_models()
-        ids = [str(m.get("id") or "") for m in models if m.get("id")]
-        if DEFAULT_IMAGE_MODEL in ids:
-            return DEFAULT_IMAGE_MODEL
-        return ids[0] if ids else DEFAULT_IMAGE_MODEL
+        # Never block on cold network I/O during default_model() resolution.
+        cached = get_cached_models(scope="key")
+        if cached:
+            active_img = [
+                str(item["id"])
+                for item in cached
+                if str(item.get("status") or "").lower() == "active"
+                and "images_generations" in (item.get("endpoints") or [])
+            ]
+            if DEFAULT_IMAGE_MODEL in active_img:
+                return DEFAULT_IMAGE_MODEL
+            if active_img:
+                return active_img[0]
+        return DEFAULT_IMAGE_MODEL
 
     def _resolve_model(self, requested: Optional[str]) -> str:
         explicit = str(requested or "").strip()
@@ -508,7 +556,7 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
         base_url, key = resolve_endpoint()
         if not key:
             return image_error_response(
-                error="No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway",
+                error="No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY",
                 error_type="missing_api_key",
                 provider=PROVIDER_NAME,
                 model=model,
@@ -565,7 +613,7 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
             if response.status_code != 200:
                 code, msg = extract_error_message(response)
                 return image_error_response(
-                    error=f"OpenGateway image HTTP {response.status_code}: {_allowlist_hint(model, code, msg)}",
+                    error=f"OpenGateway image HTTP {response.status_code}: {allowlist_hint(model, code, msg)}",
                     error_type=code or f"http_{response.status_code}",
                     provider=PROVIDER_NAME,
                     model=model,
@@ -647,6 +695,9 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
     def is_available(self) -> bool:
         return bool(resolve_endpoint()[1])
 
+    def get_setup_schema(self) -> dict[str, Any]:
+        return _setup_schema("MiniMax H3 text/image-to-video (4–15s); uses OPENGATEWAY_API_KEY")
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "modalities": ["text", "image"],
@@ -705,7 +756,7 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
         base_url, key = resolve_endpoint()
         if not key:
             return video_error_response(
-                error="No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway",
+                error="No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY",
                 error_type="missing_api_key",
                 provider=PROVIDER_NAME,
                 model=chosen_model,
@@ -757,9 +808,13 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
 
             if submit_resp.status_code not in (200, 201, 202):
                 code, msg = extract_error_message(submit_resp)
-                err_type = "model_access_denied" if code == "model_access_denied" else (code or f"http_{submit_resp.status_code}")
+                err_type = (
+                    "model_access_denied"
+                    if code == "model_access_denied"
+                    else (code or f"http_{submit_resp.status_code}")
+                )
                 return video_error_response(
-                    error=f"OpenGateway video HTTP {submit_resp.status_code}: {_allowlist_hint(chosen_model, code, msg)}",
+                    error=f"OpenGateway video HTTP {submit_resp.status_code}: {allowlist_hint(chosen_model, code, msg)}",
                     error_type=err_type,
                     provider=PROVIDER_NAME,
                     model=chosen_model,
@@ -780,7 +835,10 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
             while video_id and status not in _VIDEO_TERMINAL_OK and status not in _VIDEO_TERMINAL_ERR:
                 if time.monotonic() >= deadline:
                     return video_error_response(
-                        error=f"OpenGateway video job '{video_id}' timed out after {int(self._poll_deadline_s)}s (last status: {status or 'unknown'})",
+                        error=(
+                            f"OpenGateway video job '{video_id}' timed out after "
+                            f"{int(self._poll_deadline_s)}s (last status: {status or 'unknown'})"
+                        ),
                         error_type="timeout",
                         provider=PROVIDER_NAME,
                         model=chosen_model,
@@ -797,7 +855,7 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                 if poll_resp.status_code != 200:
                     code, msg = extract_error_message(poll_resp)
                     return video_error_response(
-                        error=f"OpenGateway video poll HTTP {poll_resp.status_code}: {_allowlist_hint(chosen_model, code, msg)}",
+                        error=f"OpenGateway video poll HTTP {poll_resp.status_code}: {allowlist_hint(chosen_model, code, msg)}",
                         error_type=code or f"http_{poll_resp.status_code}",
                         provider=PROVIDER_NAME,
                         model=chosen_model,
@@ -823,16 +881,40 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                     aspect_ratio=ar,
                 )
 
-            # Download finished video via /content with bearer auth, falling back to URL field.
+            # Download finished video with follow_redirects=False so Bearer auth is never
+            # forwarded to a redirected third-party object-storage URL.
             saved_path = None
             if video_id:
+                content_url = f"{base_url}/videos/{video_id}/content"
                 content_resp = httpx.get(
-                    f"{base_url}/videos/{video_id}/content",
+                    content_url,
                     headers=headers,
-                    follow_redirects=True,
+                    follow_redirects=False,
                     timeout=_VIDEO_HTTP_TIMEOUT,
                 )
-                if content_resp.status_code == 200 and content_resp.content:
+                if content_resp.status_code in _REDIRECT_STATUSES:
+                    location = str(content_resp.headers.get("location") or "").strip()
+                    if not location:
+                        return video_error_response(
+                            error=f"OpenGateway video content redirect missing Location for '{video_id}'",
+                            error_type="empty_response",
+                            provider=PROVIDER_NAME,
+                            model=chosen_model,
+                            prompt=clean_prompt,
+                            aspect_ratio=ar,
+                        )
+                    target_url = urljoin(content_url, location)
+                    if not is_safe_remote_url(target_url):
+                        return video_error_response(
+                            error=f"OpenGateway video redirect failed SSRF safety check: {redact_url(target_url)}",
+                            error_type="unsafe_redirect",
+                            provider=PROVIDER_NAME,
+                            model=chosen_model,
+                            prompt=clean_prompt,
+                            aspect_ratio=ar,
+                        )
+                    saved_path = save_url_video(target_url, prefix="opengateway")
+                elif content_resp.status_code == 200 and content_resp.content:
                     saved_path = save_bytes_video(content_resp.content, prefix="opengateway", extension="mp4")
 
             if saved_path is None:
@@ -841,6 +923,15 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                     return video_error_response(
                         error=f"OpenGateway video job '{video_id}' completed but no content was downloadable",
                         error_type="empty_response",
+                        provider=PROVIDER_NAME,
+                        model=chosen_model,
+                        prompt=clean_prompt,
+                        aspect_ratio=ar,
+                    )
+                if not is_safe_remote_url(direct_url):
+                    return video_error_response(
+                        error=f"OpenGateway video URL failed SSRF safety check: {redact_url(direct_url)}",
+                        error_type="unsafe_url",
                         provider=PROVIDER_NAME,
                         model=chosen_model,
                         prompt=clean_prompt,

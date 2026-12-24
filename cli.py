@@ -1,0 +1,270 @@
+"""CLI subcommand (``hermes opengateway``) and slash command (``/opengateway``)."""
+
+from __future__ import annotations
+
+import getpass
+import sys
+from collections import Counter
+from typing import Any
+
+import httpx
+
+if __package__:
+    from .client import (
+        DEFAULT_TIMEOUT,
+        auth_headers,
+        extract_error_message,
+        fetch_models,
+        normalize_base_url,
+        resolve_endpoint_with_source,
+        save_api_key,
+    )
+else:
+    from client import (
+        DEFAULT_TIMEOUT,
+        auth_headers,
+        extract_error_message,
+        fetch_models,
+        normalize_base_url,
+        resolve_endpoint_with_source,
+        save_api_key,
+    )
+
+_ENDPOINT_LABELS = (
+    ("chat_completions", "LLM chat"),
+    ("audio_speech", "TTS"),
+    ("audio_transcriptions", "STT"),
+    ("images_generations", "Image gen"),
+    ("images_edits", "Image edit"),
+    ("videos", "Video"),
+    ("decisions", "Decisions"),
+    ("embeddings", "Embeddings"),
+)
+
+
+def _fetch_credits(base_url: str, key: str) -> dict[str, Any]:
+    resp = httpx.get(f"{base_url}/credits", headers=auth_headers(key), timeout=DEFAULT_TIMEOUT)
+    if resp.status_code != 200:
+        code, msg = extract_error_message(resp)
+        suffix = f" ({code})" if code else ""
+        raise RuntimeError(f"HTTP {resp.status_code}{suffix}: {msg}")
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected /credits response shape")
+    return data
+
+
+def _count_active_endpoints(models: list[dict[str, Any]]) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for item in models:
+        if str(item.get("status") or "").lower() == "retired":
+            continue
+        for ep in item.get("endpoints") or []:
+            counts[str(ep)] += 1
+    return counts
+
+
+def _format_status_lines(
+    *,
+    base_url: str,
+    key_source: str,
+    credits: dict[str, Any] | None = None,
+    models: list[dict[str, Any]] | None = None,
+    error: str = "",
+) -> list[str]:
+    lines = ["OpenGateway status:"]
+    lines.append(f"  Base URL: {base_url}")
+    if not key_source:
+        lines.append("  API key:  not set")
+        lines.append("  Setup:    hermes opengateway login  (or `hermes plugins config opengateway`)")
+        return lines
+    lines.append(f"  API key:  configured (source: {key_source})")
+    if error:
+        lines.append(f"  Probe:    failed ({error})")
+        return lines
+    if isinstance(credits, dict):
+        bal = credits.get("balance")
+        avail = credits.get("available_balance")
+        cur = credits.get("currency") or "USD"
+        kstatus = (credits.get("key") or {}).get("status") or "unknown"
+        lines.append(f"  Balance:  {bal} {cur} (available: {avail}, key status: {kstatus})")
+    if models is not None:
+        counts = _count_active_endpoints(models)
+        parts = [f"{label}: {counts.get(ep, 0)}" for ep, label in _ENDPOINT_LABELS]
+        lines.append(f"  Models:   {len(models)} total allowed")
+        lines.append("  Caps:     " + ", ".join(parts))
+    return lines
+
+
+def _cmd_login(args: Any) -> int:
+    raw_key = ""
+    if getattr(args, "api_key_stdin", False):
+        raw_key = sys.stdin.read().strip()
+    elif getattr(args, "api_key", None):
+        raw_key = str(args.api_key).strip()
+    else:
+        try:
+            raw_key = getpass.getpass("OpenGateway API key: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return 1
+
+    if not raw_key:
+        print("No API key provided.", file=sys.stderr)
+        return 1
+
+    cur_base, _, _ = resolve_endpoint_with_source()
+    raw_base = getattr(args, "base_url", None)
+    target_base = normalize_base_url(raw_base) if raw_base else cur_base
+
+    credits: dict[str, Any] | None = None
+    models: list[dict[str, Any]] | None = None
+    if not getattr(args, "no_verify", False):
+        try:
+            credits = _fetch_credits(target_base, raw_key)
+        except Exception as exc:
+            print(f"Verification failed against {target_base}/credits: {exc}", file=sys.stderr)
+            return 1
+        try:
+            resp = httpx.get(
+                f"{target_base}/models",
+                headers=auth_headers(raw_key),
+                timeout=DEFAULT_TIMEOUT,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                raw_items = payload.get("data", []) if isinstance(payload, dict) else []
+                models = [m for m in raw_items if isinstance(m, dict) and m.get("id")]
+        except Exception:
+            models = None
+
+    try:
+        save_api_key(raw_key, base_url=raw_base if raw_base else None)
+    except Exception as exc:
+        print(f"Failed to save API key: {exc}", file=sys.stderr)
+        return 1
+
+    print("Saved OPENGATEWAY_API_KEY to the active profile .env.")
+    for line in _format_status_lines(
+        base_url=target_base,
+        key_source="OPENGATEWAY_API_KEY",
+        credits=credits,
+        models=models,
+    ):
+        print(line)
+    print("LLM provider 'opengateway' is registered automatically (e.g. `/model opengateway:<model>`).")
+    return 0
+
+
+def _cmd_status(args: Any) -> int:
+    base_url, key, key_source = resolve_endpoint_with_source()
+    if not key:
+        for line in _format_status_lines(base_url=base_url, key_source=""):
+            print(line)
+        return 1
+    credits: dict[str, Any] | None = None
+    models: list[dict[str, Any]] | None = None
+    err = ""
+    try:
+        credits = _fetch_credits(base_url, key)
+        models = fetch_models(scope="key", force=True)
+    except Exception as exc:
+        err = str(exc)
+    for line in _format_status_lines(
+        base_url=base_url,
+        key_source=key_source,
+        credits=credits,
+        models=models,
+        error=err,
+    ):
+        print(line)
+    return 0 if not err else 1
+
+
+def _cmd_models(args: Any) -> int:
+    scope = "public" if getattr(args, "public", False) else "key"
+    endpoint = str(getattr(args, "endpoint", None) or "").strip()
+    try:
+        catalog = fetch_models(scope=scope)
+    except Exception as exc:
+        print(f"Failed to fetch OpenGateway models: {exc}", file=sys.stderr)
+        return 1
+    rows = []
+    for item in catalog:
+        status = str(item.get("status") or "").lower()
+        if status == "retired":
+            continue
+        eps = item.get("endpoints") or []
+        if endpoint and endpoint not in eps:
+            continue
+        rows.append((str(item.get("id") or ""), ",".join(str(e) for e in eps)))
+    rows.sort()
+    print(f"OpenGateway models (scope={scope}{f', endpoint={endpoint}' if endpoint else ''}): {len(rows)}")
+    for mid, eps in rows:
+        print(f"  {mid:<44} {eps}")
+    return 0
+
+
+def setup_cli(parser: Any) -> None:
+    sub = parser.add_subparsers(dest="og_action")
+
+    for alias in ("login", "setup"):
+        p_login = sub.add_parser(alias, help="Save and verify OPENGATEWAY_API_KEY (enables LLM + media + tools)")
+        p_login.add_argument("--api-key", help="API key value (prefer interactive prompt or --api-key-stdin)")
+        p_login.add_argument("--api-key-stdin", action="store_true", help="Read API key from stdin")
+        p_login.add_argument("--base-url", help="Optional custom OpenGateway API base URL")
+        p_login.add_argument("--no-verify", action="store_true", help="Save without calling /v1/credits")
+        p_login.set_defaults(func=_cmd_login)
+
+    p_status = sub.add_parser("status", help="Show OpenGateway key status, balance, and model counts")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_models = sub.add_parser("models", help="List available OpenGateway models")
+    p_models.add_argument("--endpoint", help="Filter by endpoint (e.g. chat_completions, audio_speech, images_generations, videos)")
+    p_models.add_argument("--public", action="store_true", help="Browse the full public catalog instead of key-allowed models")
+    p_models.set_defaults(func=_cmd_models)
+
+    parser.set_defaults(func=handle_cli)
+
+
+def handle_cli(args: Any) -> int:
+    action = getattr(args, "og_action", None)
+    if action in ("login", "setup"):
+        return _cmd_login(args)
+    if action == "models":
+        return _cmd_models(args)
+    return _cmd_status(args)
+
+
+def handle_slash_command(raw_args: str = "") -> str:
+    """Read-only ``/opengateway`` status command (refuses secrets passed in chat)."""
+    text = (raw_args or "").strip()
+    if text and text.lower() not in ("status", "help"):
+        return (
+            "Do not paste API keys into chat messages (chat transcripts are saved).\n"
+            "Set your OpenGateway key safely with one of:\n"
+            "  - `hermes opengateway login`\n"
+            "  - `hermes plugins config opengateway`\n"
+            "  - Desktop Plugins -> OpenGateway settings\n"
+            "  - `OPENGATEWAY_API_KEY=...` in your profile `.env`"
+        )
+    base_url, key, key_source = resolve_endpoint_with_source()
+    if not key:
+        return "\n".join(_format_status_lines(base_url=base_url, key_source=""))
+    credits: dict[str, Any] | None = None
+    models: list[dict[str, Any]] | None = None
+    err = ""
+    try:
+        credits = _fetch_credits(base_url, key)
+        models = fetch_models(scope="key")
+    except Exception as exc:
+        err = str(exc)
+    return "\n".join(
+        _format_status_lines(
+            base_url=base_url,
+            key_source=key_source,
+            credits=credits,
+            models=models,
+            error=err,
+        )
+    )

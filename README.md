@@ -2,14 +2,15 @@
 
 Unified [OpenGateway](https://opengateway.ai) plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway non-chat capabilities under a single plugin and provider name (`opengateway`):
+Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway capabilities — **including automatic LLM endpoint registration** — under a single plugin and provider name (`opengateway`):
 
+- **LLM Provider** (`llm_provider/`, via `provides_model_providers`) — automatically registers `opengateway` in Hermes' model picker and `hermes status`, dynamically listing active chat models from `GET /v1/models` (filtering out TTS/STT/image/video/decision/embedding-only models).
 - **TTS** (`tts.provider: opengateway`) — `POST /v1/audio/speech` (`sionic-ai/qwen3-tts-1.7b`), sends `language` explicitly (unlike Hermes' built-in `openai` TTS which sends `lang_code`).
 - **STT** (`stt.provider: opengateway`) — `POST /v1/audio/transcriptions` (`sionic-ai/qwen3-asr-1.7b`).
 - **Image Generation & Editing** (`image_gen.provider: opengateway`) — `POST /v1/images/generations` and `POST /v1/images/edits` (supports active Flux, SenseNova, GPT Image, Gemini Image, and MiniMax Image models).
-- **Video Generation** (`video_gen.provider: opengateway`) — `POST /v1/videos` → poll → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`).
+- **Video Generation** (`video_gen.provider: opengateway`) — `POST /v1/videos` → poll → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`). Redirect downloads strip `Authorization` and enforce SSRF checks.
 - **Decisions API tool** (`opengateway_decide`) — `POST /v1/decisions` (`sionic-ai/decider-4b` text, `sionic-ai/jev-omni` text/image/video frames).
-- **Embeddings tool** (`opengateway_embed`) — `POST /v1/embeddings` (`sionic-ai/comsat-embed-ko-8b-preview`), supporting direct embeddings, `output_path` saving, and `query` + `documents` cosine-similarity ranking.
+- **Embeddings tool** (`opengateway_embed`) — `POST /v1/embeddings` (`sionic-ai/comsat-embed-ko-8b-preview`), supporting direct embeddings, `output_path` saving (write-safety guarded), and `query` + `documents` cosine-similarity ranking.
 - **Account & Catalog tools** — `opengateway_credits` (`GET /v1/credits`), `opengateway_models` (`GET /v1/models`), and `opengateway_generation_cost` (`GET /v1/generation`).
 
 ## Install
@@ -21,15 +22,43 @@ hermes plugins uninstall opengateway-tts
 hermes plugins install human30/hermes-opengateway --enable
 ```
 
-## API Key Resolution
+## API Key Setup (One Key Enables Everything)
+
+Enter your `OPENGATEWAY_API_KEY` once using any of these supported surfaces:
+
+1. **CLI login (recommended — verifies against `/v1/credits` and `/v1/models`)**:
+   ```bash
+   hermes opengateway login
+   # or non-interactive:
+   printf '%s' "$KEY" | hermes opengateway login --api-key-stdin
+   ```
+2. **Plugin settings UI / CLI**:
+   - **Desktop / Dashboard**: Plugins → OpenGateway → **OpenGateway API Key** (`config_schema` secret field stored in `.env`)
+   - **CLI**: `hermes plugins config opengateway`
+3. **`hermes tools` / Capabilities picker**: every OpenGateway media provider declares `OPENGATEWAY_API_KEY` via `get_setup_schema()`.
+4. **Environment file (`.env`)**: set `OPENGATEWAY_API_KEY=...` (and optionally `OPENGATEWAY_BASE_URL=...`) in your Hermes profile's `.env`.
+
+Check status and available models at any time:
+
+```bash
+hermes opengateway status
+hermes opengateway models --endpoint chat_completions
+hermes opengateway models --public
+```
+
+In chat sessions, `/opengateway` displays a read-only balance and capability summary (it refuses API keys pasted into chat so secrets never enter transcripts).
+
+### Credential Resolution Order
 
 Uses the first credential found in the active Hermes profile scope:
 
-1. `providers.opengateway.api_key` in `config.yaml`
-2. The secret named by `providers.opengateway.key_env`
+1. `providers.opengateway.api_key` in `config.yaml` (if defined)
+2. The secret named by `providers.opengateway.key_env` / `api_key_env`
 3. `OPENGATEWAY_API_KEY` in `.env`
 
-Base URL resolves from `providers.opengateway.base_url`, then `OPENGATEWAY_BASE_URL`, then `https://apis.opengateway.ai/v1`. Bare hosts (e.g. `https://apis.opengateway.ai`) automatically receive `/v1`.
+Base URL resolves from `providers.opengateway.base_url`, `plugins.entries.opengateway.settings.base_url`, `OPENGATEWAY_BASE_URL`, then `https://apis.opengateway.ai/v1`. Bare hosts (e.g. `https://apis.opengateway.ai`) automatically receive `/v1`.
+
+*(For the companion LLM provider `opengateway`, `OPENGATEWAY_API_KEY` is checked first, then any existing `providers.opengateway` entry.)*
 
 > **Model allowlists**: If your OpenGateway API key restricts allowed models, ensure the models you call (e.g. `sionic-ai/qwen3-tts-1.7b`, `sionic-ai/qwen3-asr-1.7b`, `sionic-ai/flux-3-image-klein`, `minimax/MiniMax-H3`, `sionic-ai/decider-4b`, `sionic-ai/jev-omni`, `sionic-ai/comsat-embed-ko-8b-preview`) are enabled in the OpenGateway console.
 
@@ -38,6 +67,9 @@ Base URL resolves from `providers.opengateway.base_url`, then `OPENGATEWAY_BASE_
 Existing `tts.provider: opengateway` and `tts.opengateway.*` settings continue to work unchanged.
 
 ```yaml
+# LLM — automatically available as provider "opengateway" once the key is set:
+#   /model opengateway:deepseek/deepseek-v4.1-flash-ultrafast
+
 tts:
   provider: opengateway
   opengateway:
@@ -67,7 +99,7 @@ video_gen:
 | Tool | Endpoint | Notes |
 | --- | --- | --- |
 | `opengateway_decide` | `POST /v1/decisions` | Supports `noul`, `choice`, `score` (1–64 questions). Auto-selects `sionic-ai/jev-omni` when `images` or `videos` are supplied. Enforces 20 MiB per item / 32 MiB combined. |
-| `opengateway_embed` | `POST /v1/embeddings` | Direct mode (`input`) or ranking mode (`query` + `documents` cosine similarity). Supports `input_type` (`document`/`query`), optional `dimensions`, and `output_path`. |
+| `opengateway_embed` | `POST /v1/embeddings` | Direct mode (`input`) or ranking mode (`query` + `documents` cosine similarity). Supports `input_type` (`document`/`query`), optional `dimensions`, and write-guarded `output_path`. |
 | `opengateway_credits` | `GET /v1/credits` | Free balance, model credits, and key spending-limit lookup. |
 | `opengateway_models` | `GET /v1/models` | 5-minute cached catalog (key-scoped by default, or `scope: "public"`), filterable by `endpoint`, modalities, `search`, and `include_retired`. |
 | `opengateway_generation_cost` | `GET /v1/generation` | Free confirmed USD ledger lookup; retries briefly on `generation_pending`. |

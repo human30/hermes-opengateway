@@ -15,6 +15,7 @@ if __package__:
         DEFAULT_TIMEOUT,
         MAX_SINGLE_MEDIA_BYTES,
         MAX_TOTAL_MEDIA_BYTES,
+        allowlist_hint,
         auth_headers,
         extract_error_message,
         fetch_models,
@@ -26,6 +27,7 @@ else:
         DEFAULT_TIMEOUT,
         MAX_SINGLE_MEDIA_BYTES,
         MAX_TOTAL_MEDIA_BYTES,
+        allowlist_hint,
         auth_headers,
         extract_error_message,
         fetch_models,
@@ -41,6 +43,7 @@ _MAX_DECISION_QUESTIONS = 64
 _MAX_DECISION_IMAGES = 8
 _MAX_DECISION_VIDEOS = 1
 _MAX_VIDEO_FRAMES = 16
+_VALID_QUESTION_TYPES = frozenset({"noul", "choice", "score"})
 
 
 def check_opengateway_available() -> bool:
@@ -64,7 +67,7 @@ def _require_endpoint() -> tuple[str, str]:
     base_url, key = resolve_endpoint()
     if not key:
         raise RuntimeError(
-            "No OpenGateway key: set OPENGATEWAY_API_KEY or providers.opengateway"
+            "No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY"
         )
     return base_url, key
 
@@ -78,6 +81,19 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     if denom == 0.0:
         return 0.0
     return sum(float(x) * float(y) for x, y in zip(a, b)) / denom
+
+
+def _guard_local_write(path: str) -> None:
+    try:
+        from agent.file_safety import get_write_denied_error, is_write_denied
+
+        denied = get_write_denied_error(path, verb="Embedding write")
+        if denied:
+            raise PermissionError(denied)
+        if is_write_denied(path):
+            raise PermissionError(f"Embedding write denied for path: {path}")
+    except ImportError:
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +238,11 @@ MODELS_SCHEMA: dict[str, Any] = {
         "properties": {
             "endpoint": {
                 "type": "string",
-                "description": "Filter by endpoint name (e.g. audio_speech, audio_transcriptions, images_generations, images_edits, videos, decisions, embeddings, chat_completions, messages, responses).",
+                "description": (
+                    "Filter by endpoint name (e.g. audio_speech, audio_transcriptions, "
+                    "images_generations, images_edits, videos, decisions, embeddings, "
+                    "chat_completions, messages, responses)."
+                ),
             },
             "output_modality": {
                 "type": "string",
@@ -283,15 +303,33 @@ def handle_decide(args: dict[str, Any], **kwargs: Any) -> str:
 
     if "state" not in args or args["state"] is None:
         return _json_err("'state' is required and must not be null", code="invalid_request")
+    if args.get("audio"):
+        return _json_err(
+            "No current OpenGateway Decisions model accepts audio input",
+            code="invalid_request",
+        )
     questions = args.get("questions")
     if not isinstance(questions, dict) or not (1 <= len(questions) <= _MAX_DECISION_QUESTIONS):
         return _json_err(
             f"'questions' must be an object with 1 to {_MAX_DECISION_QUESTIONS} entries",
             code="invalid_request",
         )
-    for qid in questions:
+    for qid, qspec in questions.items():
         if not isinstance(qid, str) or not qid.strip():
             return _json_err("All question IDs must be non-blank strings", code="invalid_request")
+        if not isinstance(qspec, dict):
+            return _json_err(f"Question '{qid}' must be an object", code="invalid_request")
+        qtype = str(qspec.get("type") or "").strip().lower()
+        if qtype not in _VALID_QUESTION_TYPES:
+            return _json_err(
+                f"Question '{qid}' has invalid type {qspec.get('type')!r} (expected noul, choice, or score)",
+                code="invalid_request",
+            )
+        if qspec.get("instructions") is None:
+            return _json_err(
+                f"Question '{qid}' must include non-null 'instructions'",
+                code="invalid_request",
+            )
 
     raw_images = args.get("images") or []
     raw_videos = args.get("videos") or []
@@ -382,7 +420,7 @@ def handle_decide(args: dict[str, Any], **kwargs: Any) -> str:
         if response.status_code != 200:
             code, msg = extract_error_message(response)
             return _json_err(
-                f"OpenGateway /decisions HTTP {response.status_code}: {msg}",
+                f"OpenGateway /decisions HTTP {response.status_code}: {allowlist_hint(model, code, msg)}",
                 code=code or f"http_{response.status_code}",
             )
         data = response.json()
@@ -424,7 +462,7 @@ def _call_embeddings(
         code, msg = extract_error_message(response)
         raise RuntimeError(
             f"OpenGateway /embeddings HTTP {response.status_code}"
-            f"{f' ({code})' if code else ''}: {msg}"
+            f"{f' ({code})' if code else ''}: {allowlist_hint(model, code, msg)}"
         )
     payload = response.json()
     items = sorted(payload.get("data") or [], key=lambda x: int(x.get("index", 0)))
@@ -435,6 +473,7 @@ def _call_embeddings(
 
 def _write_json_file(path: str, data: dict[str, Any]) -> str:
     abs_path = os.path.abspath(os.path.expanduser(path))
+    _guard_local_write(abs_path)
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -456,6 +495,13 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
     documents = args.get("documents")
 
     try:
+        # Reject partial ranking mode explicitly instead of silently falling back to 'input'.
+        if (query is not None) != (documents is not None):
+            return _json_err(
+                "Both 'query' and 'documents' must be provided together for ranking mode",
+                code="invalid_request",
+            )
+
         # Mode 1: Semantic similarity ranking (query + documents).
         if query is not None and documents is not None:
             if not isinstance(query, str) or not query.strip():
@@ -469,6 +515,11 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
             d_vecs, d_usage = _call_embeddings(
                 base_url, key, model=model, texts=docs, input_type="document", dimensions=dimensions
             )
+            if len(q_vecs) != 1 or len(d_vecs) != len(docs):
+                return _json_err(
+                    f"Unexpected embedding count (query={len(q_vecs)}, docs={len(d_vecs)}, expected=1,{len(docs)})",
+                    code="invalid_response",
+                )
             q_vec = q_vecs[0]
             rankings = []
             for idx, (doc, d_vec) in enumerate(zip(docs, d_vecs)):

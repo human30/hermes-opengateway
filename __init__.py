@@ -1,8 +1,10 @@
 """Unified OpenGateway plugin for Hermes Agent.
 
 Registers native TTS, STT, image generation/editing, and video generation
-providers under ``"opengateway"`` plus tools for Decisions API, embeddings,
-credits, model catalog inspection, and generation cost lookup.
+providers under ``"opengateway"``, pairs with the ``llm_provider`` companion
+model-provider for automatic LLM endpoint registration, and exposes tools for
+Decisions API, embeddings, credits, model catalog inspection, and generation
+cost lookup plus ``hermes opengateway`` / ``/opengateway`` commands.
 
 Probe-safe: no network I/O or background threads run on import or ``register(ctx)``.
 """
@@ -10,6 +12,7 @@ Probe-safe: no network I/O or background threads run on import or ``register(ctx
 from __future__ import annotations
 
 if __package__:
+    from .cli import handle_cli, handle_slash_command, setup_cli
     from .providers import (
         _HAS_IMAGE_GEN,
         _HAS_TRANSCRIPTION,
@@ -34,6 +37,7 @@ if __package__:
         handle_models,
     )
 else:
+    from cli import handle_cli, handle_slash_command, setup_cli
     from providers import (
         _HAS_IMAGE_GEN,
         _HAS_TRANSCRIPTION,
@@ -60,7 +64,7 @@ else:
 
 
 def register(ctx) -> None:
-    """Register all OpenGateway providers and tools without performing I/O."""
+    """Register all OpenGateway providers, tools, and commands without performing I/O."""
     if ctx is None:
         return
 
@@ -93,3 +97,20 @@ def register(ctx) -> None:
                 requires_env=[],
                 is_async=False,
             )
+
+    if callable(getattr(ctx, "register_cli_command", None)):
+        ctx.register_cli_command(
+            "opengateway",
+            "Configure and inspect OpenGateway (LLM, TTS, STT, image, video, decisions, embeddings)",
+            setup_cli,
+            handle_cli,
+            description="Manage OPENGATEWAY_API_KEY, inspect balance, and list available OpenGateway models.",
+        )
+
+    if callable(getattr(ctx, "register_command", None)):
+        ctx.register_command(
+            "opengateway",
+            handle_slash_command,
+            description="Show OpenGateway balance and active capabilities (read-only)",
+            args_hint="[status]",
+        )

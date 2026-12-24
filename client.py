@@ -1,8 +1,9 @@
 """Shared auth, config, catalog cache, HTTP and media helpers for OpenGateway.
 
-No network I/O runs at import time. All credentials are read through
-``agent.secret_scope.get_secret`` when running inside Hermes so multi-profile
-gateways keep profile credentials isolated.
+No network I/O runs at import time. All credentials are read through public
+Hermes APIs (``agent.secret_scope.get_secret`` and ``hermes_cli.config``) so
+multi-profile gateways keep profile credentials isolated and zero private core
+imports are needed.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import mimetypes
 import os
 import threading
 import time
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -30,15 +31,30 @@ _catalog_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] =
 
 
 def get_secret_value(name: str) -> str:
-    """Read a secret from Hermes' active profile scope (fallback to env outside Hermes)."""
+    """Read a secret from Hermes' active profile scope, preferring ``.env`` over parent env."""
     if not name:
         return ""
     try:
         from agent.secret_scope import get_secret
 
-        return str(get_secret(name) or "").strip()
+        val = get_secret(name)
+        if val:
+            return str(val).strip()
     except ImportError:
-        return str(os.environ.get(name) or "").strip()
+        pass
+    except Exception:
+        pass
+    try:
+        from hermes_cli.config import get_env_value_prefer_dotenv
+
+        val = get_env_value_prefer_dotenv(name)
+        if val:
+            return str(val).strip()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+    return str(os.environ.get(name) or "").strip()
 
 
 def _load_config() -> dict[str, Any]:
@@ -65,16 +81,52 @@ def load_section(section: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _get_custom_provider(name: str) -> dict[str, Any]:
-    try:
-        from hermes_cli.runtime_provider import _get_named_custom_provider
+def _load_plugin_settings() -> dict[str, Any]:
+    plugins = load_top_config("plugins")
+    entries = plugins.get("entries")
+    if isinstance(entries, dict):
+        og = entries.get("opengateway")
+        if isinstance(og, dict):
+            settings = og.get("settings")
+            if isinstance(settings, dict):
+                return settings
+    return {}
 
-        entry = _get_named_custom_provider(name)
-        return entry if isinstance(entry, dict) else {}
-    except ImportError:
+
+def _normalize_entry_dict(entry: dict[str, Any]) -> dict[str, Any]:
+    base_url = str(
+        entry.get("base_url")
+        or entry.get("baseUrl")
+        or entry.get("url")
+        or entry.get("api")
+        or ""
+    ).strip()
+    api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip()
+    key_env = str(entry.get("key_env") or entry.get("api_key_env") or "").strip()
+    return {"base_url": base_url, "api_key": api_key, "key_env": key_env}
+
+
+def _get_custom_provider(name: str) -> dict[str, Any]:
+    """Look up a custom provider block from public ``hermes_cli.config.load_config()``."""
+    want = (name or "").strip().lower()
+    if not want:
         return {}
-    except Exception:
-        return {}
+    cfg = _load_config()
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for key, entry in providers.items():
+            if str(key).strip().lower() == want and isinstance(entry, dict):
+                return _normalize_entry_dict(entry)
+    custom = cfg.get("custom_providers")
+    if isinstance(custom, list):
+        for entry in custom:
+            if not isinstance(entry, dict):
+                continue
+            pkey = str(entry.get("provider_key") or "").strip().lower()
+            ename = str(entry.get("name") or "").strip().lower()
+            if pkey == want or ename == want:
+                return _normalize_entry_dict(entry)
+    return {}
 
 
 def normalize_base_url(raw: str) -> str:
@@ -88,36 +140,81 @@ def normalize_base_url(raw: str) -> str:
     return url
 
 
-def resolve_endpoint() -> tuple[str, str]:
-    """Resolve ``(base_url, api_key)`` for OpenGateway.
+def resolve_endpoint_with_source() -> tuple[str, str, str]:
+    """Resolve ``(base_url, api_key, key_source)`` for OpenGateway.
 
     Priority for ``api_key``:
     1. ``providers.opengateway.api_key``
-    2. Secret named by ``providers.opengateway.key_env``
+    2. Secret named by ``providers.opengateway.key_env`` / ``api_key_env``
     3. ``OPENGATEWAY_API_KEY``
 
     Priority for ``base_url``:
     1. ``providers.opengateway.base_url``
-    2. ``OPENGATEWAY_BASE_URL``
-    3. :data:`DEFAULT_BASE_URL`
+    2. ``plugins.entries.opengateway.settings.base_url``
+    3. ``OPENGATEWAY_BASE_URL``
+    4. :data:`DEFAULT_BASE_URL`
     """
     entry = _get_custom_provider("opengateway")
+    inline_key = str(entry.get("api_key") or "").strip()
     key_env = str(entry.get("key_env") or "").strip()
-    key = (
-        str(entry.get("api_key") or "").strip()
-        or (get_secret_value(key_env) if key_env else "")
-        or get_secret_value("OPENGATEWAY_API_KEY")
-    )
+
+    key = ""
+    key_source = ""
+    if inline_key:
+        key = inline_key
+        key_source = "providers.opengateway.api_key"
+    elif key_env:
+        val = get_secret_value(key_env)
+        if val:
+            key = val
+            key_source = key_env
+    if not key:
+        val = get_secret_value("OPENGATEWAY_API_KEY")
+        if val:
+            key = val
+            key_source = "OPENGATEWAY_API_KEY"
+
+    settings = _load_plugin_settings()
     raw_base = (
         str(entry.get("base_url") or "").strip()
+        or str(settings.get("base_url") or "").strip()
         or get_secret_value("OPENGATEWAY_BASE_URL")
         or DEFAULT_BASE_URL
     )
-    return normalize_base_url(raw_base), key
+    return normalize_base_url(raw_base), key, key_source
+
+
+def resolve_endpoint() -> tuple[str, str]:
+    """Resolve ``(base_url, api_key)`` for OpenGateway."""
+    base_url, key, _ = resolve_endpoint_with_source()
+    return base_url, key
+
+
+def save_api_key(api_key: str, *, base_url: str | None = None) -> None:
+    """Persist ``OPENGATEWAY_API_KEY`` (and optional ``OPENGATEWAY_BASE_URL``) to ``.env``."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("API key must not be blank")
+    from hermes_cli.config import save_env_value
+
+    save_env_value("OPENGATEWAY_API_KEY", clean_key)
+    if base_url is not None and base_url.strip():
+        save_env_value("OPENGATEWAY_BASE_URL", normalize_base_url(base_url))
+    clear_catalog_cache()
 
 
 def auth_headers(key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"}
+
+
+def allowlist_hint(model: str, code: str, message: str) -> str:
+    """Append an actionable console hint when OpenGateway rejects a model allowlist."""
+    if code == "model_access_denied":
+        return (
+            f"Model '{model}' is not enabled for this OpenGateway API key ({message}). "
+            "Add it to the key's model allowlist in https://opengateway.ai console."
+        )
+    return message
 
 
 def extract_error_message(response: httpx.Response) -> tuple[str, str]:
@@ -145,13 +242,34 @@ def extract_error_message(response: httpx.Response) -> tuple[str, str]:
 
 
 def clear_catalog_cache() -> None:
-    """Clear the in-memory ``/v1/models`` cache (useful for tests)."""
+    """Clear the in-memory ``/v1/models`` cache (useful for tests and after key changes)."""
     with _catalog_lock:
         _catalog_cache.clear()
 
 
 def _key_fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _catalog_cache_key(base_url: str, key: str, scope: str) -> tuple[tuple[str, str, str], bool]:
+    use_auth = scope == "key" and bool(key)
+    cache_id = _key_fingerprint(key) if use_auth else "public"
+    effective_scope = scope if not (scope == "key" and not key) else "public"
+    return (base_url, effective_scope, cache_id), use_auth
+
+
+def get_cached_models(scope: str = "key") -> list[dict[str, Any]] | None:
+    """Return cached ``/v1/models`` entries without performing network I/O, or ``None``."""
+    if scope not in ("key", "public"):
+        return None
+    base_url, key = resolve_endpoint()
+    cache_key, _ = _catalog_cache_key(base_url, key, scope)
+    now = time.monotonic()
+    with _catalog_lock:
+        cached = _catalog_cache.get(cache_key)
+        if cached and (now - cached[0]) < CATALOG_TTL_S:
+            return list(cached[1])
+    return None
 
 
 def fetch_models(
@@ -170,9 +288,7 @@ def fetch_models(
     if scope not in ("key", "public"):
         raise ValueError(f"Unsupported scope: {scope!r} (expected 'key' or 'public')")
     base_url, key = resolve_endpoint()
-    use_auth = scope == "key" and bool(key)
-    cache_id = _key_fingerprint(key) if use_auth else "public"
-    cache_key = (base_url, scope if not (scope == "key" and not key) else "public", cache_id)
+    cache_key, use_auth = _catalog_cache_key(base_url, key, scope)
     now = time.monotonic()
 
     if not force:
@@ -267,25 +383,53 @@ def _guess_mime(filename: str, default: str = "application/octet-stream") -> str
     return guessed or default
 
 
-def _read_url_bytes(url: str, *, max_bytes: int) -> tuple[bytes, str, str]:
+def is_safe_remote_url(url: str) -> bool:
+    """Validate a remote URL via Hermes' public ``tools.url_safety.is_safe_url``."""
     try:
-        from utils.url_safety import create_ssrf_safe_client, is_safe_url
+        from tools.url_safety import is_safe_url
 
-        if not is_safe_url(url):
-            raise ValueError(f"Media URL failed SSRF safety check: {url}")
-        client_ctx = create_ssrf_safe_client(timeout=60.0, follow_redirects=True)
+        return bool(is_safe_url(url))
     except ImportError:
-        client_ctx = httpx.Client(timeout=60.0, follow_redirects=False)
+        try:
+            from utils.url_safety import is_safe_url
 
-    with client_ctx as client:
+            return bool(is_safe_url(url))
+        except ImportError:
+            parsed = urlparse(url)
+            return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
+def _create_safe_http_client() -> httpx.Client:
+    try:
+        from tools.url_safety import create_ssrf_safe_client
+
+        return create_ssrf_safe_client(timeout=60.0, follow_redirects=True)
+    except ImportError:
+        try:
+            from utils.url_safety import create_ssrf_safe_client
+
+            return create_ssrf_safe_client(timeout=60.0, follow_redirects=True)
+        except ImportError:
+            return httpx.Client(timeout=60.0, follow_redirects=False)
+
+
+def _read_url_bytes(url: str, *, max_bytes: int) -> tuple[bytes, str, str]:
+    safe_label = redact_url(url)
+    if not is_safe_remote_url(url):
+        raise ValueError(f"Media URL failed SSRF safety check: {safe_label}")
+
+    with _create_safe_http_client() as client:
         with client.stream("GET", url) as resp:
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                raise ValueError(f"Failed to fetch media URL ({resp.status_code}): {safe_label}")
             chunks: list[bytes] = []
             total = 0
             for chunk in resp.iter_bytes():
                 total += len(chunk)
                 if total > max_bytes:
-                    raise ValueError(f"Media exceeds maximum allowed size of {max_bytes} bytes")
+                    raise ValueError(
+                        f"Media from {safe_label} exceeds maximum allowed size of {max_bytes} bytes"
+                    )
                 chunks.append(chunk)
             raw = b"".join(chunks)
             content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
@@ -361,8 +505,9 @@ def load_media_data_url(
 
 
 def redact_url(url: str) -> str:
-    """Drop query strings when showing remote URLs in logs/errors."""
+    """Drop query strings and userinfo when showing remote URLs in logs/errors."""
     parsed = urlparse(url)
     if not parsed.scheme:
         return url
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    host = parsed.netloc.rpartition("@")[2]
+    return f"{parsed.scheme}://{host}{parsed.path}"
