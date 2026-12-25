@@ -3,16 +3,15 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { beforeEach, mock, test } from 'node:test'
 
-const SDK = 'data:text/javascript,' + encodeURIComponent(`
+const asModule = source => 'data:text/javascript,' + encodeURIComponent(source)
+const SDK = `
   export const MODEL_MENU_ROW_AREA = 'modelMenu.row'
   export const host = globalThis.sdkHost
   export const gatewayActivationEpoch = () => globalThis.sdkEpoch
-`)
-const SOURCE = (await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8'))
-  .replace("'@hermes/plugin-sdk'", () => JSON.stringify(SDK))
-
-const MINUTE = 60_000
-const OPENGATEWAY = { provider: 'opengateway', model: 'z-ai/glm-5.3-flash-ultrafast', label: 'GLM 5.3 Flash' }
+`
+const SOURCE = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+const load = async sdk =>
+  (await import(asModule(SOURCE.replace("'@hermes/plugin-sdk'", () => JSON.stringify(asModule(sdk)))))).default
 
 function atom(value) {
   const listeners = new Set()
@@ -24,373 +23,467 @@ function atom(value) {
   }
 }
 
+/** TanStack Query's cache, as far as it matters here: it reports every change at once. */
+class QueryCache {
+  queries = []
+  listeners = new Set()
+  getQueryCache() { return this }
+  subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn) }
+  findAll({ queryKey }) { return this.queries.filter(query => queryKey.every((part, i) => query.queryKey[i] === part)) }
+  add(queryKey, data) {
+    const report = type => this.listeners.forEach(fn => fn({ query, type }))
+    const query = {
+      queryKey,
+      state: { data },
+      changes: 0,
+      setState(change) {
+        query.state = { ...query.state, ...change }
+        query.changes += 1
+        report('updated')
+      }
+    }
+    this.queries.push(query)
+    report('added')
+    return query
+  }
+}
+
 const state = {
+  activeSessionId: atom(null),
   connectionId: atom('local'),
+  focusedSessionId: atom(null),
   focusedSessionOwner: atom({ connectionId: 'local', profile: 'default' }),
   gateway: atom('open'),
   profile: atom('default')
 }
 globalThis.sdkHost = { state }
 globalThis.sdkEpoch = 1
-const { default: plugin } = await import('data:text/javascript,' + encodeURIComponent(SOURCE))
+const plugin = await load(SDK + 'export const queryClient = { getQueryCache: () => globalThis.sdkCache }')
+const pluginInOldHermes = await load(SDK)
+
+const MINUTE = 60_000
+const PLAIN = 'openai/gpt-5.4-mini'
+const FAST = 'deepseek/deepseek-v4.1-flash-ultrafast'
+const SANTA = 'deepseek/deepseek-v4.1-flash-santa'
+const price = (input, output, discount_percent) => ({ input, output, cache: null, free: false, ...(discount_percent && { discount_percent }) })
+const always = pricing => [{ from: null, until: null, pricing }]
+const PRICES = { [PLAIN]: always(price('$0.75', '$4.50')), [FAST]: always(price('$0.18', '$0.72', 70)) }
+const NOW_PRICED = { [PLAIN]: price('$0.75', '$4.50'), [FAST]: price('$0.18', '$0.72', 70) }
+
+const OPENROUTER = { slug: 'openrouter', name: 'OpenRouter', models: ['a/b'], pricing: { 'a/b': price('$1.00', '$2.00') } }
+const OPENGATEWAY = { slug: 'opengateway', name: 'OpenGateway', models: [PLAIN, FAST, SANTA] }
+const catalog = (...rest) => ({ model: PLAIN, provider: 'opengateway', providers: [OPENROUTER, { ...OPENGATEWAY }, ...rest] })
+const DRAFT = ['model-options', 'default', 'global', 'owner', 'local']
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 let app
+let cache
 
-function start(balances, reply) {
-  app = {
-    balances, calls: [], priceReads: 0, prices: null, events: {}, timers: [], windowEvents: {}, disposers: [],
-    row: null, registered: 0
-  }
-  app.reply = reply ?? (() => ({ balance: app.balances[state.focusedSessionOwner.get()?.profile] ?? null }))
-  app.priceReply = () => ({ age_ms: 0, prices: app.prices })
-  plugin.register({
+function start({ balance = { default: '$12.34' }, prices = PRICES, using = plugin } = {}) {
+  app = { asks: [], balance, prices, timers: [], disposers: [], row: null, registered: 0 }
+  app.reply = path =>
+    path === '/prices'
+      ? { age_ms: 0, prices: app.prices }
+      : { balance: app.balance[state.focusedSessionOwner.get()?.profile] ?? null }
+  using.register({
     register(contribution) {
       assert.equal(contribution.area, 'modelMenu.row')
       app.row = contribution
       app.registered += 1
-      return () => { app.row = null }
     },
     rest: async (path, options) => {
-      if (path === '/prices') {
-        app.priceReads += 1
-        return app.priceReply()
-      }
-      app.calls.push([path, options])
-      return app.reply()
+      assert.deepEqual(options, { timeoutMs: 15_000 })
+      app.asks.push(path)
+      return app.reply(path)
     },
     onDispose: fn => app.disposers.push(fn),
-    onEvent: (type, fn) => { app.events[type] = fn },
-    setInterval: (fn, ms) => app.timers.push({ fn, ms, at: Date.now() + ms }),
     setTimeout: (fn, ms) => {
       const timer = { fn, at: Date.now() + ms }
       app.timers.push(timer)
       return () => { app.timers = app.timers.filter(other => other !== timer) }
-    },
-    addEventListener: (target, type, fn) => { app.windowEvents[type] = fn }
+    }
   })
 }
-const badge = (row = OPENGATEWAY) => app.row?.data.decorate(row)?.badge ?? null
+
 async function pass(ms) {
   const end = Date.now() + ms
   for (;;) {
     const timer = app.timers.filter(({ at }) => at <= end).sort((a, b) => a.at - b.at)[0]
     mock.timers.tick(Math.max(0, (timer?.at ?? end) - Date.now()))
     if (!timer) return
-    if (timer.ms) timer.at += timer.ms
-    else app.timers = app.timers.filter(other => other !== timer)
+    app.timers = app.timers.filter(other => other !== timer)
     timer.fn()
     await settle()
   }
 }
 
+/** What Hermes does when the list opens: it looks up each row's label. */
+const draw = () => [PLAIN, FAST, SANTA].map(model => app.row.data.decorate({ provider: 'opengateway', model, label: '' })?.badge ?? null)
+async function open() {
+  draw()
+  await pass(0)
+}
+const NO_LABELS = [null, null, null]
+const entry = query => query.state.data.providers.find(({ slug }) => slug === 'opengateway')
+const heading = query => entry(query).name.replaceAll('\u200b', '')
+
 beforeEach(() => {
   mock.timers.reset()
   mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
-  globalThis.window = {}
-  globalThis.document = { visibilityState: 'visible' }
   globalThis.location = { hash: '#/' }
   app?.disposers.forEach(fn => fn())
+  state.activeSessionId.set(null)
+  state.focusedSessionId.set(null)
   state.connectionId.set('local')
   state.focusedSessionOwner.set({ connectionId: 'local', profile: 'default' })
   state.gateway.set('open')
+  globalThis.sdkEpoch = 1
+  globalThis.sdkCache = cache = new QueryCache()
 })
 
-test('every OpenGateway model carries the balance, and no other model does', async () => {
-  start({ default: '$12.34' })
-  assert.equal(badge(), null, 'nothing is shown before the first answer')
-  await settle()
-  assert.equal(badge(), '$12.34')
-  assert.equal(badge({ ...OPENGATEWAY, provider: 'openrouter' }), null)
-  assert.equal(badge({ ...OPENGATEWAY, provider: 'anthropic' }), null)
-  assert.deepEqual(app.calls, [['/balance', { timeoutMs: 15_000 }]])
-})
-
-test('looking a row up does not read the balance', async () => {
-  start({ default: '$12.34' })
-  await settle()
-  for (let i = 0; i < 100; i += 1) badge()
-  assert.equal(app.calls.length, 1)
-})
-
-test('another agent never sees the previous balance, not even while its own loads', async () => {
-  start({ default: '$12.34', work: '$3.00' })
-  await settle()
-  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
-  assert.equal(badge(), null)
-  await settle()
-  assert.equal(badge(), '$3.00')
-
-  // The same agent name on another machine is another account.
-  app.balances.work = null
-  state.focusedSessionOwner.set({ connectionId: 'nas', profile: 'work' })
-  await settle()
-  assert.equal(badge(), null)
-})
-
-test('an answer that arrives after a switch is dropped', async () => {
-  const waiting = []
-  start({}, () => new Promise(resolve => waiting.push(resolve)))
-  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
-  assert.equal(waiting.length, 2)
-  waiting[1]({ balance: '$3.00' })
-  await settle()
-  waiting[0]({ balance: '$12.34' })
-  await settle()
-  assert.equal(badge(), '$3.00')
-})
-
-test('nothing is shown or asked while the owner of the chat is unknown or the gateway is down', async () => {
-  start({ default: '$12.34' })
-  await settle()
-  state.focusedSessionOwner.set(null)
-  assert.equal(badge(), null)
-  await pass(3 * MINUTE)
-  assert.equal(app.calls.length, 1)
-  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'default' })
-  await settle()
-  assert.equal(badge(), '$12.34')
-  state.gateway.set('closed')
-  assert.equal(badge(), null)
-})
-
-test('a failed read takes the old balance away, and the next minute tries again', async () => {
-  start({ default: '$12.34' })
-  await settle()
-  app.balances.default = null
-  await pass(5 * MINUTE)
-  assert.equal(badge(), null)
-  app.balances.default = '$11.00'
-  await pass(MINUTE)
-  assert.equal(badge(), '$11.00')
-
-  app.reply = () => { throw new Error('offline') }
-  await pass(5 * MINUTE)
-  assert.equal(badge(), null)
-})
-
-test('it asks every five minutes, and within a minute of a chat reply', async () => {
-  start({ default: '$12.34' })
-  await settle()
-  await pass(4 * MINUTE)
-  assert.equal(app.calls.length, 1)
-  await pass(MINUTE)
-  assert.equal(app.calls.length, 2)
-  app.balances.default = '$12.30'
-  app.events['message.complete']()
-  assert.equal(app.calls.length, 2)
-  const before = app.registered
-  await pass(MINUTE)
-  assert.equal(badge(), '$12.30')
-  assert.equal(app.calls.length, 3)
-  await pass(5 * MINUTE)
-  assert.equal(app.calls.length, 4)
-  assert.equal(app.registered, before + 1, 'an unchanged amount does not redraw the list')
-})
-
-test('a hidden window asks nothing, and drops its balance after ten minutes', async () => {
-  start({ default: '$12.34' })
-  await settle()
-  document.visibilityState = 'hidden'
-  await pass(10 * MINUTE)
-  assert.equal(badge(), '$12.34')
-  await pass(MINUTE)
-  assert.equal(badge(), null)
-  assert.equal(app.calls.length, 1)
-  document.visibilityState = 'visible'
-  app.windowEvents.focus()
-  await settle()
-  assert.equal(badge(), '$12.34')
-})
-
-test("the Kanban board's picker, which lists the default agent's models, shows no balance", async () => {
-  start({ default: '$12.34' })
-  await settle()
-  location.hash = '#/kanban?board=main'
-  assert.equal(badge(), null)
-  location.hash = '#/'
-  assert.equal(badge(), '$12.34')
-})
-
-// --- Prices -------------------------------------------------------------------------------
-
-const ULTRAFAST = { provider: 'opengateway', model: 'deepseek/deepseek-v4.1-flash-ultrafast', label: 'DeepSeek' }
-const SANTA = { provider: 'opengateway', model: 'deepseek/deepseek-v4.1-flash-santa', label: 'DeepSeek' }
-const SALE = '−70% $0.18/$0.72'
-
-/** What opening the list shows for a row, once the read that this starts has come back. */
-async function open(row = ULTRAFAST) {
-  badge(row)
+test("every price is in Hermes' own place, and the balance once beside the provider's name", async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  draw()
+  assert.equal(entry(list).pricing, undefined, 'the list does not wait')
   await pass(0)
-  return badge(row)
-}
+  assert.deepEqual(entry(list).pricing, NOW_PRICED)
+  assert.equal(heading(list), 'OpenGateway · $12.34')
+  assert.deepEqual(draw(), NO_LABELS)
 
-test('a discounted model shows its price, and every other model keeps the balance', async () => {
-  start({ default: '$12.34' })
-  app.prices = { [ULTRAFAST.model]: [[null, null, SALE]] }
-  await settle()
-  assert.equal(badge(ULTRAFAST), '$12.34', 'the list does not wait for a price')
-  await pass(0)
-  assert.equal(badge(ULTRAFAST), SALE)
-  assert.equal(badge(), '$12.34')
-  assert.equal(badge({ ...ULTRAFAST, provider: 'openrouter' }), null)
-
-  app.balances.default = null
-  await pass(5 * MINUTE)
-  assert.equal(badge(ULTRAFAST), SALE, 'a price does not depend on the balance')
-  assert.equal(badge(), null)
+  const { providers, ...rest } = list.state.data
+  assert.equal(providers[0], OPENROUTER, "another provider's entry is not touched")
+  assert.deepEqual(rest, { model: PLAIN, provider: 'opengateway' })
+  assert.deepEqual(entry(list).models, OPENGATEWAY.models)
+  assert.deepEqual(entry(list).aliases, ['OpenGateway'], 'Hermes still finds the provider by its name')
+  assert.equal(app.row.data.decorate({ provider: 'openrouter', model: 'a/b', label: '' }), null)
 })
 
-test('prices are read when the list opens, once for all rows, and never while it is closed', async () => {
-  start({ default: '$12.34' })
-  app.prices = { [ULTRAFAST.model]: [[null, null, SALE]] }
-  await pass(60 * MINUTE)
-  assert.equal(app.priceReads, 0)
-
-  for (let i = 0; i < 100; i += 1) badge(ULTRAFAST)
-  await pass(0)
-  assert.equal(app.priceReads, 1)
-  await pass(MINUTE - 1000)
+test('a search for a version number does not match the balance', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start({ balance: { default: '$14.10' } })
   await open()
-  assert.equal(app.priceReads, 1, 'a price read within the last minute is used again')
+  assert.equal(heading(list), 'OpenGateway · $14.10')
+  assert.ok(!entry(list).name.includes('4.1'))
+  assert.ok(entry(list).name.startsWith('OpenGateway'))
+})
 
-  // The old price stays until the new one is here.
-  await pass(MINUTE)
-  app.prices = { [ULTRAFAST.model]: [[null, null, '−80% $0.12/$0.48']] }
-  assert.equal(badge(ULTRAFAST), SALE)
-  await pass(0)
-  assert.equal(badge(ULTRAFAST), '−80% $0.12/$0.48')
-  assert.equal(app.priceReads, 2)
-
-  badge({ ...ULTRAFAST, provider: 'openrouter' })
+test('figures are read when the list opens, once for all rows, and never while it is closed', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
   await pass(60 * MINUTE)
-  assert.equal(app.priceReads, 2)
+  assert.deepEqual(app.asks, [])
+
+  for (let i = 0; i < 30; i += 1) draw()
+  await pass(0)
+  assert.deepEqual(app.asks, ['/balance', '/prices'])
+  await pass(MINUTE - 1)
+  await open()
+  assert.equal(app.asks.length, 2, 'figures read within the last minute are used again')
+
+  // The old ones stay until the new ones are here.
+  await pass(1)
+  app.balance.default = '$12.30'
+  app.prices = { [FAST]: always(price('$0.12', '$0.48', 80)) }
+  draw()
+  assert.equal(heading(list), 'OpenGateway · $12.34')
+  assert.deepEqual(entry(list).pricing, NOW_PRICED)
+  await pass(0)
+  assert.equal(heading(list), 'OpenGateway · $12.30')
+  assert.deepEqual(entry(list).pricing, { [FAST]: price('$0.12', '$0.48', 80) })
+  assert.equal(app.asks.length, 4)
+  await pass(60 * MINUTE)
+  assert.equal(app.asks.length, 4)
+})
+
+test('a discounted model makes room for its name by leaving out the price of cached input', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start({
+    prices: {
+      [PLAIN]: always({ ...price('$0.75', '$4.50'), cache: '$0.075' }),
+      [FAST]: always({ ...price('$0.18', '$0.72', 70), cache: '$0.0036', was_input: '$0.60', was_output: '$2.40' })
+    }
+  })
+  await open()
+  assert.deepEqual(entry(list).pricing, {
+    [PLAIN]: { ...price('$0.75', '$4.50'), cache: '$0.075' },
+    [FAST]: { ...price('$0.18', '$0.72', 70), was_input: '$0.60', was_output: '$2.40' }
+  })
+})
+
+test('unchanged figures leave the list as it is', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  await open()
+  const { data } = list.state
+  await pass(MINUTE)
+  await open()
+  assert.equal(app.asks.length, 4)
+  assert.equal(list.state.data, data)
 })
 
 test('an announced change shows at its time, without another read', async () => {
-  start({ default: '$12.34' })
+  const list = cache.add(DRAFT, catalog())
   const change = Date.now() + 90_500
-  app.prices = {
-    [ULTRAFAST.model]: [[null, change, SALE], [change, change + 2 * MINUTE, '−40% $0.36/$1.44']],
-    [SANTA.model]: [[null, change, '−99% $0.003/$0.012'], [change, null, '']]
-  }
-  assert.equal(await open(), SALE)
-  assert.equal(badge(SANTA), '−99% $0.003/$0.012')
-  const redrawn = app.registered
-
-  // Rows of an open list are only looked up again when the plugin says that they changed.
+  const later = price('$0.36', '$1.44', 40)
+  start({
+    prices: {
+      [FAST]: [{ from: null, until: change, pricing: NOW_PRICED[FAST] }, { from: change, until: change + 2 * MINUTE, pricing: later }],
+      [SANTA]: [{ from: null, until: change, pricing: price('$0.003', '$0.012', 99) }, { from: change, until: null, pricing: price('$0.30', '$1.20') }]
+    }
+  })
+  await open()
+  assert.deepEqual(entry(list).pricing, { [FAST]: NOW_PRICED[FAST], [SANTA]: price('$0.003', '$0.012', 99) })
   await pass(change - Date.now() - 1)
-  assert.equal(app.registered, redrawn)
+  assert.deepEqual(entry(list).pricing[FAST], NOW_PRICED[FAST])
   await pass(1)
-  assert.equal(app.registered, redrawn + 1)
-  assert.equal(app.priceReads, 1)
-  app.priceReply = () => new Promise(() => {})
-  assert.equal(badge(ULTRAFAST), '−40% $0.36/$1.44')
-  assert.equal(badge(SANTA), '$12.34', 'back at the list price it is a model like any other')
-
-  // After the last price that was announced, none is known.
+  assert.deepEqual(entry(list).pricing, { [FAST]: later, [SANTA]: price('$0.30', '$1.20') })
   await pass(2 * MINUTE)
-  assert.equal(badge(ULTRAFAST), '$12.34')
-  assert.equal(app.registered, redrawn + 2)
+  assert.deepEqual(entry(list).pricing, { [SANTA]: price('$0.30', '$1.20') }, 'after the last announced price, none is known')
+  assert.equal(app.asks.length, 2)
 })
 
-test('a computer that slept through both changes shows neither old price', async () => {
-  start({ default: '$12.34' })
-  const change = Date.now() + 2 * MINUTE
-  app.prices = { [ULTRAFAST.model]: [[null, change, SALE], [change, change + 2 * MINUTE, '−40% $0.36/$1.44']] }
-  assert.equal(await open(), SALE)
-  mock.timers.tick(5 * MINUTE) // The clock moves on, but no timer has run yet.
-  assert.equal(badge(ULTRAFAST), '$12.34')
+test('a list that Hermes reads again has the figures before anyone sees it', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  await open()
+  const seen = []
+  cache.subscribe(() => seen.push(heading(list)))
+  list.setState({ data: catalog() })
+  assert.deepEqual([...new Set(seen)], ['OpenGateway · $12.34'])
+  assert.deepEqual(entry(list).pricing, NOW_PRICED)
+
+  // So does a list that is loaded later, such as that of the next chat.
+  state.focusedSessionId.set('chat-2')
+  assert.equal(heading(cache.add(['model-options', 'default', 'chat-2', 'owner', 'local'], catalog())), 'OpenGateway · $12.34')
+  assert.deepEqual(app.asks, ['/balance', '/prices'])
 })
 
-test('a price that can no longer be read goes away', async () => {
-  start({ default: '$12.34' })
-  app.prices = { [ULTRAFAST.model]: [[null, null, SALE]] }
-  assert.equal(await open(), SALE)
-  for (const broken of [
-    () => ({ prices: null }),
-    () => { throw new Error('404') },
-    () => ({ age_ms: 0, prices: { [ULTRAFAST.model]: 'odd' } })
-  ]) {
-    const good = app.priceReply
-    app.priceReply = broken
-    await pass(MINUTE)
-    assert.equal(badge(ULTRAFAST), SALE)
-    await pass(0)
-    assert.equal(badge(ULTRAFAST), '$12.34')
-    app.priceReply = good
-    await pass(MINUTE)
-    assert.equal(await open(), SALE)
-  }
-})
-
-test('a price older than ten minutes is not shown, counting the time it spent in the backend', async () => {
-  start({ default: '$12.34' })
-  app.prices = { [ULTRAFAST.model]: [[null, null, SALE]] }
-  app.priceReply = () => ({ age_ms: 40_000, prices: app.prices })
-  assert.equal(await open(), SALE)
-  const redrawn = app.registered
-  await pass(10 * MINUTE - 40_001)
-  assert.equal(app.registered, redrawn)
-  await pass(1)
-  assert.equal(app.registered, redrawn + 1, 'an open list is told, and so reads the price again')
-  assert.equal(badge(ULTRAFAST), '$12.34')
-  await pass(0)
-  assert.equal(badge(ULTRAFAST), SALE)
-  assert.equal(app.priceReads, 2)
-})
-
-test('another agent never sees the previous prices, and an open list reads its own', async () => {
-  start({ default: '$12.34', work: '$3.00' })
-  app.prices = { [ULTRAFAST.model]: [[null, null, SALE]] }
-  assert.equal(await open(), SALE)
-
-  const waiting = []
-  app.priceReply = () => new Promise(resolve => waiting.push(resolve))
+test('a copy that Hermes makes of a filled list does not name the balance twice', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  await open()
+  const copy = () => ({ ...list.state.data, providers: list.state.data.providers.map(({ usage, ...row }) => row) })
+  list.setState({ data: copy() })
+  app.balance.default = '$11.00'
   await pass(MINUTE)
-  badge(ULTRAFAST)
-  await pass(0)
-  const redrawn = app.registered
-  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
-  assert.ok(app.registered > redrawn)
-  assert.equal(badge(ULTRAFAST), null)
-  await pass(0)
-  assert.equal(waiting.length, 2)
-  waiting[1]({ age_ms: 0, prices: { [ULTRAFAST.model]: [[null, null, '−50% $0.30/$1.20']] } })
-  await settle()
-  waiting[0]({ age_ms: 0, prices: app.prices })
-  await settle()
-  assert.equal(badge(ULTRAFAST), '−50% $0.30/$1.20')
+  await open()
+  assert.equal(heading(list), 'OpenGateway · $11.00')
+  assert.deepEqual(entry(list).aliases, ['OpenGateway'])
 })
 
-test('no price is read or shown for an unknown agent, a hidden window or the Kanban board', async () => {
-  start({ default: '$12.34' })
-  app.prices = { [ULTRAFAST.model]: [[null, null, SALE]] }
-  await settle()
-  for (const [away, back] of [
-    [() => state.gateway.set('closed'), () => state.gateway.set('open')],
-    [() => state.focusedSessionOwner.set(null), () => state.focusedSessionOwner.set({ connectionId: 'local', profile: 'default' })],
-    [() => { document.visibilityState = 'hidden' }, () => { document.visibilityState = 'visible' }],
-    [() => { location.hash = '#/kanban' }, () => { location.hash = '#/' }]
-  ]) {
-    away()
-    assert.notEqual(await open(), SALE)
-    assert.equal(app.priceReads, 0)
-    back()
-    await settle()
+test('a figure that can no longer be read goes away, and the other one stays', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  const good = app.reply
+  for (const broken of [() => null, () => ({ balance: 5, prices: null }), () => { throw new Error('404') }]) {
+    await open()
+    assert.deepEqual([heading(list), entry(list).pricing], ['OpenGateway · $12.34', NOW_PRICED])
+    app.reply = path => (path === '/balance' ? broken() : good(path))
+    await pass(MINUTE)
+    await open()
+    assert.deepEqual([entry(list).name, entry(list).pricing], ['OpenGateway', NOW_PRICED])
+    app.reply = path => (path === '/prices' ? broken() : good(path))
+    await pass(MINUTE)
+    await open()
+    assert.deepEqual([heading(list), entry(list).pricing], ['OpenGateway · $12.34', {}])
+    app.reply = broken
+    await pass(MINUTE)
+    await open()
+    assert.deepEqual([entry(list).name, entry(list).pricing], ['OpenGateway', undefined])
+    app.reply = good
+    await pass(MINUTE)
   }
-  assert.equal(await open(), SALE)
 })
 
-test('an answer that arrives after the plugin was switched off changes nothing', async () => {
+test('a figure older than ten minutes is not shown, counting the time it spent in the backend', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  app.reply = path => (path === '/prices' ? { age_ms: 40_000, prices: PRICES } : { balance: '$12.34' })
+  await open()
+  await pass(10 * MINUTE - 40_001)
+  assert.deepEqual(entry(list).pricing, NOW_PRICED)
+  await pass(1)
+  assert.deepEqual(entry(list).pricing, {})
+  assert.equal(heading(list), 'OpenGateway · $12.34')
+  await pass(40_000)
+  assert.deepEqual(list.state.data, { ...catalog(), providers: [OPENROUTER, { ...OPENGATEWAY, aliases: undefined, pricing: undefined }] })
+})
+
+test('another agent never sees the previous figures, not even while its own load', async () => {
+  const mine = cache.add(DRAFT, catalog())
+  const works = cache.add(['model-options', 'work', 'global', 'owner', 'local'], catalog())
+  start({ balance: { default: '$12.34', work: '$3.00' } })
+  await open()
+  assert.deepEqual([heading(mine), heading(works)], ['OpenGateway · $12.34', 'OpenGateway'])
+  assert.equal(entry(works).pricing, undefined)
+
   const waiting = []
-  start({}, () => new Promise(resolve => waiting.push(() => resolve({ balance: '$12.34' }))))
-  app.priceReply = () => new Promise(resolve => waiting.push(() => resolve({ prices: { [ULTRAFAST.model]: [[null, null, SALE]] } })))
+  const good = app.reply
+  app.reply = path => { const answer = good(path); return new Promise(resolve => waiting.push(() => resolve(answer))) }
+  await pass(MINUTE)
   await open()
   assert.equal(waiting.length, 2)
-  app.disposers.forEach(fn => fn())
+  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
+  assert.deepEqual([heading(mine), heading(works)], ['OpenGateway', 'OpenGateway'])
+  waiting.splice(0).forEach(answer => answer())
+  await settle()
+  assert.deepEqual([heading(mine), heading(works)], ['OpenGateway', 'OpenGateway'], 'an answer from before the switch is dropped')
+  app.reply = good
+  await open()
+  assert.deepEqual([heading(mine), heading(works)], ['OpenGateway', 'OpenGateway · $3.00'])
+
+  // The same agent name on another machine is another account, and so is another backend behind the same name.
+  state.focusedSessionOwner.set({ connectionId: 'nas', profile: 'work' })
+  assert.equal(heading(works), 'OpenGateway')
+  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
+  await open()
+  assert.equal(heading(works), 'OpenGateway · $3.00')
+  app.reply = path => new Promise(resolve => waiting.push(() => resolve(good(path))))
+  await pass(MINUTE)
+  await open()
+  globalThis.sdkEpoch = 2 // Nothing tells the plugin about this one.
+  waiting.splice(0).forEach(answer => answer())
+  await settle()
+  assert.equal(heading(works), 'OpenGateway')
+})
+
+test('of all cached lists, only those of the agent and the chat in focus are filled in', async () => {
+  state.focusedSessionId.set('chat-1')
+  const own = [
+    ['model-options', 'default', 'global'],
+    DRAFT,
+    // The window can still be on another agent than the chat in it.
+    ['model-options', 'work', 'chat-1', 'owner', 'local']
+  ].map(key => cache.add(key, catalog()))
+  const others = [
+    ['model-options', 'default', 'chat-2', 'owner', 'local'],
+    ['model-options', 'default', 'global', 'owner', 'nas'],
+    ['model-options', 'work', 'global', 'owner', 'local'],
+    ['model-options', 'delegation', 'default'],
+    ['model-options', 'global'],
+    ['model-options', 'global', 'local', 'default'],
+    ['another-list', 'default', 'global']
+  ].map(key => cache.add(key, catalog()))
+  const empty = cache.add(['model-options', 'default', 'global', 'owner', ''], undefined)
+  start()
+  await open()
+  assert.deepEqual(own.map(heading), Array(3).fill('OpenGateway · $12.34'))
+  assert.deepEqual(others.map(({ changes }) => changes), Array(7).fill(0))
+  assert.equal(empty.changes, 0)
+
+  // Moving on to another chat of the same agent takes the figures along.
+  state.focusedSessionId.set('chat-2')
+  assert.deepEqual([heading(own[2]), heading(others[0])], ['OpenGateway', 'OpenGateway · $12.34'])
+  assert.equal(app.asks.length, 2)
+})
+
+test('nothing is asked or shown while the owner of the chat is unknown or the gateway is down', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  for (const [away, back] of [
+    [() => state.focusedSessionOwner.set(null), () => state.focusedSessionOwner.set({ connectionId: 'local', profile: 'default' })],
+    [() => state.gateway.set('closed'), () => state.gateway.set('open')]
+  ]) {
+    app.asks = []
+    await open()
+    assert.equal(heading(list), 'OpenGateway · $12.34')
+    away()
+    assert.equal(heading(list), 'OpenGateway')
+    await open()
+    assert.deepEqual(app.asks, ['/balance', '/prices'])
+    back()
+  }
+})
+
+test('prices that Hermes has itself stay as they are', async () => {
+  const own = { [PLAIN]: price('$1.00', '$1.00') }
+  const list = cache.add(DRAFT, { providers: [{ ...OPENGATEWAY, pricing: own, aliases: ['og'] }] })
+  start()
+  await open()
+  assert.equal(entry(list).pricing, own)
+  assert.deepEqual(entry(list).aliases, ['og', 'OpenGateway'])
+  assert.equal(heading(list), 'OpenGateway · $12.34')
+})
+
+test("a list is left alone while Hermes still waits for Nous' prices", async () => {
+  const nous = { slug: 'nous', name: 'Nous Portal', usage_multipliers: { a: 1 }, pricing_pending: true }
+  const list = cache.add(DRAFT, catalog(nous))
+  start()
+  await open()
+  assert.equal(list.changes, 0)
+  assert.deepEqual(draw(), NO_LABELS)
+  list.setState({ data: catalog({ ...nous, pricing_pending: false }) })
+  assert.equal(heading(list), 'OpenGateway · $12.34')
+
+  // Another agent's figures go away also then.
+  list.setState({ data: { ...list.state.data, providers: list.state.data.providers.map(row => (row.slug === 'nous' ? nous : row)) } })
+  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
+  assert.equal(heading(list), 'OpenGateway')
+})
+
+test('switching the plugin off puts everything back, and a late answer changes nothing', async () => {
+  const list = cache.add(DRAFT, catalog())
+  start()
+  await open()
+  const waiting = []
+  app.reply = () => new Promise(resolve => waiting.push(() => resolve({ balance: '$9.99', prices: PRICES })))
+  await pass(MINUTE)
+  await open()
   const registered = app.registered
+  app.disposers.forEach(fn => fn())
+  app.timers = [] // Hermes stops these itself.
   waiting.forEach(answer => answer())
   await settle()
+  assert.equal(entry(list).name, 'OpenGateway')
+  assert.equal(entry(list).pricing, undefined)
   assert.equal(app.registered, registered)
+  assert.deepEqual(app.timers, [])
+  assert.equal(cache.listeners.size, 0)
+  assert.ok(Object.values(state).every(({ listeners }) => listeners.size === 0))
+})
+
+// --- A Hermes in which the list can't be filled in ------------------------------------------
+
+test('without the list, discounted models carry their price as a label and the others the balance', async () => {
+  for (const [using, prepare] of [
+    [pluginInOldHermes, () => cache.add(DRAFT, catalog())],
+    [plugin, () => {}],
+    [plugin, () => cache.add(['model-options', { profile: 'default' }], catalog())],
+    [plugin, () => { cache.findAll = () => { throw new Error('gone') } }]
+  ]) {
+    app?.disposers.forEach(fn => fn())
+    globalThis.sdkCache = cache = new QueryCache()
+    prepare()
+    start({ using })
+    assert.deepEqual(draw(), NO_LABELS)
+    await pass(0)
+    assert.deepEqual(draw(), ['$12.34', '−70% $0.18/$0.72', '$12.34'])
+    assert.equal(app.row.data.decorate({ provider: 'openrouter', model: 'a/b', label: '' }), null)
+
+    const { registered } = app
+    await pass(MINUTE)
+    await open()
+    assert.equal(app.registered, registered, 'unchanged labels are not drawn again')
+    app.balance.default = null
+    await pass(MINUTE)
+    await open()
+    assert.deepEqual(draw(), [null, '−70% $0.18/$0.72', null])
+    assert.equal(app.registered, registered + 1)
+    location.hash = '#/kanban?board=main'
+    assert.deepEqual(draw(), NO_LABELS, "the Kanban board's list is the default agent's")
+    location.hash = '#/'
+    state.focusedSessionOwner.set({ connectionId: 'local', profile: 'work' })
+    assert.deepEqual(draw(), NO_LABELS)
+    state.focusedSessionOwner.set({ connectionId: 'local', profile: 'default' })
+  }
+})
+
+test('the labels make way as soon as there is a list to fill in', async () => {
+  start()
+  await open()
+  assert.deepEqual(draw(), ['$12.34', '−70% $0.18/$0.72', '$12.34'])
+  const list = cache.add(DRAFT, catalog())
+  assert.equal(heading(list), 'OpenGateway · $12.34')
+  assert.deepEqual(draw(), NO_LABELS)
 })

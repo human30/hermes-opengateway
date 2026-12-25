@@ -33,4 +33,4 @@ async def balance() -> dict[str, str | None]:
 
 @router.get("/prices")
 async def prices() -> dict[str, Any]:
-    return await asyncio.to_thread(_ask, "price_labels") or {"prices": None}
+    return await asyncio.to_thread(_ask, "model_prices") or {"prices": None}

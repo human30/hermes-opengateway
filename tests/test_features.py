@@ -590,20 +590,34 @@ def _catalog(pricing: dict[str, Any]) -> dict[str, Any]:
     return {"data": [_model(model, pricing=price) for model, price in pricing.items()]}
 
 
-def test_the_desktop_gets_each_changing_price_with_its_times(llm):
-    llm.replies["models"] = _catalog(PRICING)
+def _phase(price: str, percent: Any = None, was: str = "", cache: str | None = None, at: Any = None, until: Any = None):
+    """One entry of what the Desktop half is sent, from ``input/output`` texts."""
+    pricing: dict[str, Any] = dict(zip(("input", "output"), price.split("/")), cache=cache, free=False)
+    if percent:
+        pricing["discount_percent"] = percent
+    if was:
+        pricing.update(zip(("was_input", "was_output"), was.split("/")))
+    return {"from": at, "until": until, "pricing": pricing}
+
+
+def test_the_desktop_gets_every_chat_models_price_with_its_times(llm):
+    llm.replies["models"] = _catalog({**PRICING, "a/free": {"prompt": "0", "completion": "0"}})
     llm.replies["models"]["data"] += [
         _model("sionic-ai/decider-4b", "decisions", pricing=PRICING[ECO]),
         {**_model("a/gone", pricing=PRICING[ECO]), "status": "retired"},
     ]
-    labels = llm.profile.price_labels()
-    assert labels["age_ms"] < 1000
+    reply = llm.profile.model_prices()
+    assert reply["age_ms"] < 1000
     change, back, end = map(_at, ("2026-12-28T01:00:00Z", "2026-12-28T04:00:00Z", "2026-12-27T15:00:00Z"))
-    assert labels["prices"] == {
-        ULTRAFAST: [[None, change, "−70% $0.18/$0.72"], [change, back, "−40% $0.36/$1.44"]],
-        # Back at the list price there is nothing to show.
-        SANTA: [[None, end, "−99% $0.003/$0.012"], [end, None, ""]],
-        ECO: [[None, None, "−90% $0.03/$0.12"]],
+    assert reply["prices"].pop("a/free")[0]["pricing"]["free"] is True
+    assert reply["prices"] == {
+        ULTRAFAST: [
+            _phase("$0.18/$0.72", 70, "$0.60/$2.40", "$0.0036", until=change),
+            _phase("$0.36/$1.44", 40, "$0.60/$2.40", "$0.0072", at=change, until=back),
+        ],
+        SANTA: [_phase("$0.003/$0.012", 99, "$0.30/$1.20", until=end), _phase("$0.30/$1.20", at=end)],
+        ECO: [_phase("$0.03/$0.12", 90, "$0.30/$1.20")],
+        "openai/gpt-5.4-mini": [_phase("$0.75/$4.50")],
     }
 
 
@@ -611,14 +625,14 @@ def test_the_desktop_gets_each_changing_price_with_its_times(llm):
     ("per_token", "text"),
     [
         ("0.000001188", "$1.19"),
-        ("0.000003", "$3"),
+        ("0.000003", "$3.00"),
         ("0.0000012", "$1.20"),
         ("0.000000105", "$0.105"),
         ("0.0000000036", "$0.0036"),
-        ("0.00000099999", "$1"),
+        ("0.00000099999", "$1.00"),
         (0.0000006, "$0.60"),
-        ("0.00015", "$150"),
-        ("0", "$0"),
+        ("0.00015", "$150.00"),
+        ("0", "$0.00"),
         ("-0.000001", None),
         ("NaN", None),
         ("Infinity", None),
@@ -640,33 +654,33 @@ def test_a_price_is_read_per_million_tokens(llm, per_token, text):
     [
         ({"prompt": None}, None),
         ({"completion": "?"}, None),
-        ({"discount_percent": None}, None),
-        ({"discount_percent": "0"}, None),
-        ({"discount_percent": "-20"}, None),
-        ({"discount_percent": "250"}, None),
-        ({"discount_percent": 10**400}, None),
-        ({"discount_percent": "NaN"}, None),
-        ({"discount_percent": 33.3}, ["−33.3% $0.03/$0.12"]),
-        ({"until": "soon", "next": "later"}, ["−90% $0.03/$0.12"]),
-        ({"next": {"at": "2026-12-28T01:00:00Z"}}, ["−90% $0.03/$0.12"]),
-        ({"list": None}, ["−90% $0.03/$0.12"]),
-        # The regular price of a model whose next discount is already announced.
-        ({"discount_percent": None, "until": "2026-12-28T01:00:00Z"}, ["$0.03/$0.12"]),
+        ({"input_cache_read": "?"}, [_phase("$0.03/$0.12", 90, "$0.30/$1.20")]),
+        ({"discount_percent": None}, [_phase("$0.03/$0.12")]),
+        ({"discount_percent": "0"}, [_phase("$0.03/$0.12")]),
+        ({"discount_percent": "-20"}, [_phase("$0.03/$0.12")]),
+        ({"discount_percent": "250"}, [_phase("$0.03/$0.12")]),
+        ({"discount_percent": 10**400}, [_phase("$0.03/$0.12")]),
+        ({"discount_percent": "NaN"}, [_phase("$0.03/$0.12")]),
+        ({"discount_percent": 33.333}, [_phase("$0.03/$0.12", 33.3, "$0.30/$1.20")]),
+        ({"until": "soon", "next": "later"}, [_phase("$0.03/$0.12", 90, "$0.30/$1.20")]),
+        (
+            {"next": {"at": "2026-12-28T01:00:00Z"}},
+            [_phase("$0.03/$0.12", 90, "$0.30/$1.20", until=_at("2026-12-28T01:00:00Z"))],
+        ),
+        ({"list": None}, [_phase("$0.03/$0.12", 90)]),
     ],
 )
-def test_an_odd_price_is_left_out_and_the_model_stays(llm, change, phases):
+def test_an_odd_price_field_is_left_out_and_the_model_stays(llm, change, phases):
     llm.replies["models"] = _catalog({ECO: {**PRICING[ECO], **change}, "a/b": "free", "a/c": None, "a/d": []})
-    prices = llm.profile.price_labels()["prices"]
-    assert prices.keys() <= {ECO}
-    assert ([text for _, _, text in prices[ECO]] if ECO in prices else None) == phases
+    assert llm.profile.model_prices()["prices"] == ({ECO: phases} if phases else {})
     assert llm.profile.fetch_models(api_key="k") == [ECO, "a/b", "a/c", "a/d"]
 
 
 def test_a_price_that_breaks_the_reader_does_not_break_the_model_list(llm, monkeypatch):
-    monkeypatch.setattr(llm.mod, "_changing_price", lambda pricing: 1 / 0)
+    monkeypatch.setattr(llm.mod, "_price_phases", lambda pricing: 1 / 0)
     llm.replies["models"] = _catalog(PRICING)
     assert ECO in llm.profile.fetch_models(api_key="k")
-    assert llm.profile.price_labels() is None
+    assert llm.profile.model_prices() is None
 
 
 def test_prices_share_one_read_with_the_model_list_and_a_failed_read_clears_them(llm, monkeypatch):
@@ -675,17 +689,17 @@ def test_prices_share_one_read_with_the_model_list_and_a_failed_read_clears_them
     llm.replies["models"] = _catalog(PRICING)
     llm.profile.fetch_models(api_key="k")
     now[0] += llm.mod.PRICES_TTL_S - 1
-    assert llm.profile.price_labels()["age_ms"] == 44_000
+    assert llm.profile.model_prices()["age_ms"] == 44_000
     assert len(llm.requests) == 1
 
     now[0] += 1
-    assert llm.profile.price_labels()["age_ms"] == 0
+    assert llm.profile.model_prices()["age_ms"] == 0
     assert len(llm.requests) == 2
 
     now[0] += llm.mod.PRICES_TTL_S
     llm.replies["models"] = TimeoutError("slow")
-    assert llm.profile.price_labels() is None
-    assert llm.profile.price_labels() is None
+    assert llm.profile.model_prices() is None
+    assert llm.profile.model_prices() is None
     assert llm.profile.price_lines() is None
     assert len(llm.requests) == 3
 
@@ -700,7 +714,7 @@ def test_windows_that_ask_together_cause_one_read(llm, monkeypatch):
 
     monkeypatch.setattr(llm.profile, "fetch_models", _slow)
     with ThreadPoolExecutor(4) as pool:
-        replies = [job.result()["prices"] for job in [pool.submit(llm.profile.price_labels) for _ in range(4)]]
+        replies = [job.result()["prices"] for job in [pool.submit(llm.profile.model_prices) for _ in range(4)]]
     assert len(llm.requests) == 1
     assert all(ECO in reply for reply in replies)
 
@@ -711,12 +725,12 @@ def test_each_key_has_its_own_prices_and_no_key_asks_nothing(llm, monkeypatch):
         llm.mod, "_get_env_prefer_dotenv", lambda name: key[0] if name.endswith("API_KEY") else ""
     )
     llm.replies["models"] = _catalog(PRICING)
-    assert ECO in llm.profile.price_labels()["prices"]
+    assert ECO in llm.profile.model_prices()["prices"]
     key[0] = "second-key"
     llm.replies["models"] = _catalog({})
-    assert llm.profile.price_labels()["prices"] == {}
+    assert llm.profile.model_prices()["prices"] == {}
     key[0] = ""
-    assert llm.profile.price_labels() is None
+    assert llm.profile.model_prices() is None
     assert len(llm.requests) == 2
     assert not any("key" in str(entry) for entry in llm.mod._prices)
 
@@ -796,8 +810,8 @@ def _load_route(monkeypatch, profile):
 
 def test_the_desktop_routes_answer_with_amounts_only(monkeypatch, caplog):
     caplog.set_level("DEBUG")
-    prices = {"age_ms": 5, "prices": {ECO: [[None, None, "−90% $0.03/$0.12"]]}}
-    routes = _load_route(monkeypatch, SimpleNamespace(balance_text=lambda: "$12.34", price_labels=lambda: prices))
+    prices = {"age_ms": 5, "prices": {ECO: [_phase("$0.03/$0.12", 90)]}}
+    routes = _load_route(monkeypatch, SimpleNamespace(balance_text=lambda: "$12.34", model_prices=lambda: prices))
     assert asyncio.run(routes["/balance"]()) == {"balance": "$12.34"}
     assert asyncio.run(routes["/prices"]()) == prices
 
@@ -805,8 +819,8 @@ def test_the_desktop_routes_answer_with_amounts_only(monkeypatch, caplog):
         raise RuntimeError("Bearer secret-key")
 
     for profile in (
-        SimpleNamespace(balance_text=_broken, price_labels=_broken),
-        SimpleNamespace(balance_text=lambda: None, price_labels=lambda: None),
+        SimpleNamespace(balance_text=_broken, model_prices=_broken),
+        SimpleNamespace(balance_text=lambda: None, model_prices=lambda: None),
         None,
     ):
         routes = _load_route(monkeypatch, profile)
