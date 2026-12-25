@@ -249,8 +249,32 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _balance_window(data: dict[str, Any]) -> dict[str, Any] | None:
+    """The balance as a share of ``full_balance_usd``, or None when that is not set.
+
+    Hermes' model picker draws only percentages, and a prepaid balance has none of its own.
+    So the user says what counts as full; nothing is guessed.
+    """
+    amounts = []
+    for raw in (_plugin_settings().get("full_balance_usd"), data.get("available_balance")):
+        try:
+            amounts.append(float(raw) if not isinstance(raw, bool) else math.nan)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    full, available = amounts
+    if not math.isfinite(full) or full <= 0 or not math.isfinite(available):
+        return None
+    if str(data.get("currency") or "USD").upper() != "USD":
+        return None
+    return {
+        "label": f"Balance {_money(available)} of {_money(full)}",
+        "used_percent": min(100.0, max(0.0, 100.0 * (1.0 - available / full))),
+        "reset_at": None,
+    }
+
+
 def _usage_parts(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Turn a ``/v1/credits`` reply into limit windows and text lines for ``/usage``."""
+    """Turn a ``/v1/credits`` reply into gauges and text lines for the model picker and ``/usage``."""
     lines = [f"Balance: {_money(data.get('available_balance'))} available"]
     for credit in data.get("model_credits") or []:
         if not isinstance(credit, dict):
@@ -263,7 +287,8 @@ def _usage_parts(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]
     if key.get("status") and key["status"] != "active":
         reason = str(key.get("suspension_reason") or "").replace("_", " ")
         lines.append(f"API key: {key['status']}{f' ({reason})' if reason else ''}")
-    windows: list[dict[str, Any]] = []
+    balance = _balance_window(data)
+    windows: list[dict[str, Any]] = [balance] if balance else []
     limits = key.get("spending_limit") if isinstance(key.get("spending_limit"), dict) else {}
     if limits.get("enforcement") != "none":
         for name in ("daily", "weekly", "monthly"):
@@ -274,14 +299,16 @@ def _usage_parts(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]
                 limit, spent = float(window["limit"]), float(window["spent"])
             except (KeyError, TypeError, ValueError):
                 continue
+            if not (math.isfinite(limit) and math.isfinite(spent)):
+                continue
             windows.append(
                 {
-                    "label": f"{name.capitalize()} key limit",
+                    # The picker shows only the label and the percentage, so the amounts go here.
+                    "label": f"{name.capitalize()} key limit {_money(max(0.0, limit - spent))} of {_money(limit)}",
                     "used_percent": min(100.0, 100.0 * spent / limit) if limit > 0 else 100.0,
                     "reset_at": _parse_time(window.get("resets_at")),
                 }
             )
-            lines.append(f"{name.capitalize()} key limit: {_money(spent)} of {_money(limit)} spent")
     return windows, lines
 
 
