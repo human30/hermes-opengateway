@@ -18,3 +18,4 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install httpx pytest
       - run: pytest -v
+      - run: node --test tests/desktop.test.mjs

@@ -1,0 +1,9 @@
+{
+  "name": "opengateway",
+  "label": "OpenGateway",
+  "description": "Reads the OpenGateway balance for the Hermes Desktop model list",
+  "version": "0.6.0",
+  "tab": { "path": "/opengateway", "hidden": true },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}
