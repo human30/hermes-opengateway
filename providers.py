@@ -15,41 +15,47 @@ import os
 import re
 import time
 from typing import Any, Iterator, Optional
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import httpx
 
 if __package__:
     from .client import (
         DEFAULT_TIMEOUT,
+        TRANSIENT_STATUSES,
         allowlist_hint,
         auth_headers,
         extract_error_message,
         get_cached_models,
         get_secret_value,
         is_safe_remote_url,
-        load_media_bytes,
+        load_audio_bytes,
+        load_image_bytes,
         load_section,
         load_top_config,
         models_for_endpoint,
         redact_url,
         resolve_endpoint,
+        retry_delay_s,
     )
 else:
     from client import (
         DEFAULT_TIMEOUT,
+        TRANSIENT_STATUSES,
         allowlist_hint,
         auth_headers,
         extract_error_message,
         get_cached_models,
         get_secret_value,
         is_safe_remote_url,
-        load_media_bytes,
+        load_audio_bytes,
+        load_image_bytes,
         load_section,
         load_top_config,
         models_for_endpoint,
         redact_url,
         resolve_endpoint,
+        retry_delay_s,
     )
 
 logger = logging.getLogger(__name__)
@@ -159,40 +165,38 @@ _FALLBACK_VIDEO_MODELS: list[dict[str, Any]] = [
     }
 ]
 _VIDEO_ASPECT_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
-_VIDEO_RESOLUTIONS = ("480p", "768p", "1080p", "2K")
+# MiniMax H3 renders and is priced at these three only.
+_VIDEO_RESOLUTIONS = ("480p", "768p", "2K")
 # Exact integer ratio dimensions matching OpenGateway's supported aspect ratios.
 _VIDEO_SIZE_TABLE: dict[tuple[str, str], str] = {
     ("16:9", "480p"): "832x468",
     ("16:9", "768p"): "1344x756",
-    ("16:9", "1080p"): "1920x1080",
     ("16:9", "2K"): "2560x1440",
     ("9:16", "480p"): "468x832",
     ("9:16", "768p"): "756x1344",
-    ("9:16", "1080p"): "1080x1920",
     ("9:16", "2K"): "1440x2560",
     ("1:1", "480p"): "480x480",
     ("1:1", "768p"): "768x768",
-    ("1:1", "1080p"): "1080x1080",
     ("1:1", "2K"): "1440x1440",
     ("4:3", "480p"): "640x480",
     ("4:3", "768p"): "1024x768",
-    ("4:3", "1080p"): "1440x1080",
     ("4:3", "2K"): "1920x1440",
     ("3:4", "480p"): "480x640",
     ("3:4", "768p"): "768x1024",
-    ("3:4", "1080p"): "1080x1440",
     ("3:4", "2K"): "1440x1920",
     ("21:9", "480p"): "1120x480",
     ("21:9", "768p"): "1792x768",
-    ("21:9", "1080p"): "2520x1080",
     ("21:9", "2K"): "3360x1440",
 }
-_RESOLUTION_HEIGHT = {"480p": 480, "720p": 720, "768p": 768, "1080p": 1080, "2K": 1440}
+_RESOLUTION_HEIGHT = {"480p": 480, "540p": 540, "720p": 720, "768p": 768, "1080p": 1080, "2K": 1440}
 _VIDEO_TERMINAL_OK = frozenset({"completed", "succeeded"})
 _VIDEO_TERMINAL_ERR = frozenset({"failed", "cancelled", "canceled", "expired"})
 _VIDEO_POLL_INITIAL_S = 5.0
 _VIDEO_POLL_MAX_S = 10.0
 _VIDEO_POLL_DEADLINE_S = 600.0
+_VIDEO_POLL_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+_VIDEO_DOWNLOAD_ATTEMPTS = 4
+_VIDEO_DOWNLOAD_BACKOFF_S = 2.0
 _VIDEO_HTTP_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
@@ -210,15 +214,6 @@ def _setup_schema(tag: str) -> dict[str, Any]:
             }
         ],
     }
-
-
-def _guard_local_read(path: str) -> None:
-    try:
-        from agent.file_safety import raise_if_read_blocked
-
-        raise_if_read_blocked(path)
-    except ImportError:
-        return
 
 
 def _resolve_video_resolution(value: Optional[str]) -> str:
@@ -417,14 +412,6 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
                 "error": "No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY",
             }
         try:
-            _guard_local_read(file_path)
-            if not os.path.isfile(file_path):
-                return {
-                    "success": False,
-                    "transcript": "",
-                    "provider": PROVIDER_NAME,
-                    "error": f"Audio file not found: {file_path}",
-                }
             cfg = load_section("stt")
             top_stt = load_top_config("stt")
             chosen_model = str(model or cfg.get("model") or DEFAULT_STT_MODEL).strip()
@@ -439,7 +426,7 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
             if chosen_prompt:
                 data["prompt"] = chosen_prompt
 
-            raw, fname, mime = load_media_bytes(file_path, max_bytes=100 * 1024 * 1024)
+            raw, fname, mime = load_audio_bytes(file_path, max_bytes=100 * 1024 * 1024)
             response = httpx.post(
                 f"{base_url}/audio/transcriptions",
                 headers=auth_headers(key),
@@ -588,7 +575,7 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
                     data["output_format"] = output_format
                 files: list[tuple[str, tuple[str, bytes, str]]] = []
                 for ref in sources:
-                    raw, fname, mime = load_media_bytes(ref)
+                    raw, fname, mime = load_image_bytes(ref)
                     files.append(("image", (fname, raw, mime)))
                 response = httpx.post(
                     f"{base_url}/images/edits",
@@ -677,12 +664,35 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
 # ---------------------------------------------------------------------------
 # Video Generation Provider (POST /v1/videos → poll → /content)
 # ---------------------------------------------------------------------------
+class VideoJobError(RuntimeError):
+    """A video job that OpenGateway accepted but that produced no local file.
+
+    ``recoverable`` means the video may exist or still be rendering, so submitting
+    the prompt again could pay for it twice.
+    """
+
+    def __init__(self, message: str, error_type: str, job_id: str, *, recoverable: bool = True):
+        if recoverable and job_id:
+            message = (
+                f"{message}. The job was accepted and may be billed, so do not submit it again; "
+                f"fetch the video later with `hermes opengateway video {job_id}`."
+            )
+        super().__init__(message)
+        self.error_type = error_type
+        self.job_id = job_id
+
+
+def _job_status(job: dict[str, Any]) -> str:
+    return str(job.get("status") or "").strip().lower()
+
+
 class OpenGatewayVideoGenProvider(VideoGenProvider):
     """OpenGateway asynchronous video generation provider (``minimax/MiniMax-H3``)."""
 
     _poll_initial_s = _VIDEO_POLL_INITIAL_S
     _poll_max_s = _VIDEO_POLL_MAX_S
     _poll_deadline_s = _VIDEO_POLL_DEADLINE_S
+    _download_backoff_s = _VIDEO_DOWNLOAD_BACKOFF_S
 
     @property
     def name(self) -> str:
@@ -780,8 +790,8 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
         try:
             headers = auth_headers(key)
             if ref_image:
-                raw_img, fname, mime = load_media_bytes(ref_image)
-                submit_resp = httpx.post(
+                raw_img, fname, mime = load_image_bytes(ref_image)
+                submit_resp = self._submit(
                     f"{base_url}/videos",
                     headers=headers,
                     data={
@@ -791,10 +801,9 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                         "size": size,
                     },
                     files={"input_reference": (fname, raw_img, mime)},
-                    timeout=_VIDEO_HTTP_TIMEOUT,
                 )
             else:
-                submit_resp = httpx.post(
+                submit_resp = self._submit(
                     f"{base_url}/videos",
                     headers=headers,
                     json={
@@ -803,7 +812,6 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                         "seconds": seconds,
                         "size": size,
                     },
-                    timeout=_VIDEO_HTTP_TIMEOUT,
                 )
 
             if submit_resp.status_code not in (200, 201, 202):
@@ -826,119 +834,16 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
             if not isinstance(job, dict):
                 raise RuntimeError("OpenGateway /videos returned non-object JSON")
             video_id = str(job.get("id") or "").strip()
-            status = str(job.get("status") or "").strip().lower()
             if not video_id and not (job.get("url") or job.get("video_url")):
                 raise RuntimeError("OpenGateway /videos response did not include a job id")
-
-            deadline = time.monotonic() + self._poll_deadline_s
-            interval = self._poll_initial_s
-            while video_id and status not in _VIDEO_TERMINAL_OK and status not in _VIDEO_TERMINAL_ERR:
-                if time.monotonic() >= deadline:
-                    return video_error_response(
-                        error=(
-                            f"OpenGateway video job '{video_id}' timed out after "
-                            f"{int(self._poll_deadline_s)}s (last status: {status or 'unknown'})"
-                        ),
-                        error_type="timeout",
-                        provider=PROVIDER_NAME,
-                        model=chosen_model,
-                        prompt=clean_prompt,
-                        aspect_ratio=ar,
-                    )
-                time.sleep(interval)
-                interval = min(self._poll_max_s, interval * 1.25)
-                poll_resp = httpx.get(
-                    f"{base_url}/videos/{video_id}",
-                    headers=headers,
-                    timeout=DEFAULT_TIMEOUT,
-                )
-                if poll_resp.status_code != 200:
-                    code, msg = extract_error_message(poll_resp)
-                    return video_error_response(
-                        error=f"OpenGateway video poll HTTP {poll_resp.status_code}: {allowlist_hint(chosen_model, code, msg)}",
-                        error_type=code or f"http_{poll_resp.status_code}",
-                        provider=PROVIDER_NAME,
-                        model=chosen_model,
-                        prompt=clean_prompt,
-                        aspect_ratio=ar,
-                    )
-                job = poll_resp.json()
-                status = str(job.get("status") or "").strip().lower()
-
-            if status in _VIDEO_TERMINAL_ERR:
-                err_obj = job.get("error")
-                err_msg = (
-                    str(err_obj.get("message") or err_obj)
-                    if isinstance(err_obj, dict)
-                    else str(err_obj or status)
-                )
-                return video_error_response(
-                    error=f"OpenGateway video job '{video_id}' {status}: {err_msg}",
-                    error_type=status,
-                    provider=PROVIDER_NAME,
-                    model=chosen_model,
-                    prompt=clean_prompt,
-                    aspect_ratio=ar,
-                )
-
-            # Download finished video with follow_redirects=False so Bearer auth is never
-            # forwarded to a redirected third-party object-storage URL.
-            saved_path = None
             if video_id:
-                content_url = f"{base_url}/videos/{video_id}/content"
-                content_resp = httpx.get(
-                    content_url,
-                    headers=headers,
-                    follow_redirects=False,
-                    timeout=_VIDEO_HTTP_TIMEOUT,
-                )
-                if content_resp.status_code in _REDIRECT_STATUSES:
-                    location = str(content_resp.headers.get("location") or "").strip()
-                    if not location:
-                        return video_error_response(
-                            error=f"OpenGateway video content redirect missing Location for '{video_id}'",
-                            error_type="empty_response",
-                            provider=PROVIDER_NAME,
-                            model=chosen_model,
-                            prompt=clean_prompt,
-                            aspect_ratio=ar,
-                        )
-                    target_url = urljoin(content_url, location)
-                    if not is_safe_remote_url(target_url):
-                        return video_error_response(
-                            error=f"OpenGateway video redirect failed SSRF safety check: {redact_url(target_url)}",
-                            error_type="unsafe_redirect",
-                            provider=PROVIDER_NAME,
-                            model=chosen_model,
-                            prompt=clean_prompt,
-                            aspect_ratio=ar,
-                        )
-                    saved_path = save_url_video(target_url, prefix="opengateway")
-                elif content_resp.status_code == 200 and content_resp.content:
-                    saved_path = save_bytes_video(content_resp.content, prefix="opengateway", extension="mp4")
+                job = self._wait_for_job(base_url, headers, job, video_id)
+            saved_path = self._save_job_video(base_url, headers, job, video_id)
 
-            if saved_path is None:
-                direct_url = str(job.get("url") or job.get("video_url") or "").strip()
-                if not direct_url:
-                    return video_error_response(
-                        error=f"OpenGateway video job '{video_id}' completed but no content was downloadable",
-                        error_type="empty_response",
-                        provider=PROVIDER_NAME,
-                        model=chosen_model,
-                        prompt=clean_prompt,
-                        aspect_ratio=ar,
-                    )
-                if not is_safe_remote_url(direct_url):
-                    return video_error_response(
-                        error=f"OpenGateway video URL failed SSRF safety check: {redact_url(direct_url)}",
-                        error_type="unsafe_url",
-                        provider=PROVIDER_NAME,
-                        model=chosen_model,
-                        prompt=clean_prompt,
-                        aspect_ratio=ar,
-                    )
-                saved_path = save_url_video(direct_url, prefix="opengateway")
-
+            extra_meta: dict[str, Any] = {"id": video_id, "resolution": res, "size": size}
+            asked = str(resolution or "").strip()
+            if asked and asked.lower() != res.lower():
+                extra_meta["requested_resolution"] = asked
             return video_success_response(
                 video=str(saved_path),
                 model=chosen_model,
@@ -947,8 +852,20 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                 aspect_ratio=ar,
                 duration=seconds,
                 provider=PROVIDER_NAME,
-                extra={"id": video_id, "resolution": res, "size": size},
+                extra=extra_meta,
             )
+        except VideoJobError as exc:
+            failed = video_error_response(
+                error=str(exc),
+                error_type=exc.error_type,
+                provider=PROVIDER_NAME,
+                model=chosen_model,
+                prompt=clean_prompt,
+                aspect_ratio=ar,
+            )
+            if exc.job_id:
+                failed["job_id"] = exc.job_id
+            return failed
         except Exception as exc:
             return video_error_response(
                 error=f"OpenGateway video generation failed: {exc}",
@@ -958,3 +875,161 @@ class OpenGatewayVideoGenProvider(VideoGenProvider):
                 prompt=clean_prompt,
                 aspect_ratio=ar,
             )
+
+    @staticmethod
+    def _submit(url: str, **request: Any) -> httpx.Response:
+        """POST a new job once; it is never retried, because each accepted POST is a paid video."""
+        try:
+            return httpx.post(url, timeout=_VIDEO_HTTP_TIMEOUT, **request)
+        except (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+            raise VideoJobError(
+                f"OpenGateway did not answer the video request ({type(exc).__name__}). The job may have "
+                "been accepted, so check https://opengateway.ai before submitting it again.",
+                "submit_unconfirmed",
+                "",
+            ) from exc
+
+    def fetch_job(self, job_id: str) -> str:
+        """Wait for an already submitted job and return the local path of its video."""
+        video_id = str(job_id or "").strip()
+        if not video_id:
+            raise ValueError("job id must not be blank")
+        base_url, key = resolve_endpoint()
+        if not key:
+            raise RuntimeError(
+                "No OpenGateway key: run `hermes opengateway login` or set OPENGATEWAY_API_KEY"
+            )
+        headers = auth_headers(key)
+        job = self._wait_for_job(base_url, headers, {}, video_id, poll_now=True)
+        return self._save_job_video(base_url, headers, job, video_id)
+
+    def _wait_for_job(
+        self,
+        base_url: str,
+        headers: dict[str, str],
+        job: dict[str, Any],
+        video_id: str,
+        *,
+        poll_now: bool = False,
+    ) -> dict[str, Any]:
+        """Poll until the job finishes, riding out transient errors until the deadline."""
+        deadline = time.monotonic() + self._poll_deadline_s
+        interval = self._poll_initial_s
+        delay = 0.0 if poll_now else interval
+        trouble = ""
+        while True:
+            status = _job_status(job)
+            if status in _VIDEO_TERMINAL_OK:
+                return job
+            if status in _VIDEO_TERMINAL_ERR:
+                err_obj = job.get("error")
+                detail = err_obj.get("message") if isinstance(err_obj, dict) else None
+                raise VideoJobError(
+                    f"OpenGateway video job '{video_id}' {status}: {detail or err_obj or status}",
+                    status,
+                    video_id,
+                    recoverable=False,
+                )
+            if time.monotonic() >= deadline:
+                raise VideoJobError(
+                    f"OpenGateway video job '{video_id}' did not finish within "
+                    f"{int(self._poll_deadline_s)}s (last status: {status or 'unknown'}"
+                    f"{f', last problem: {trouble}' if trouble else ''})",
+                    "timeout",
+                    video_id,
+                )
+            time.sleep(delay)
+            interval = min(self._poll_max_s, interval * 1.25)
+            delay = interval
+            try:
+                response = httpx.get(
+                    f"{base_url}/videos/{quote(video_id, safe='')}",
+                    headers=headers,
+                    timeout=_VIDEO_POLL_TIMEOUT,
+                )
+                payload = response.json() if response.status_code == 200 else None
+            except (httpx.TransportError, ValueError) as exc:
+                trouble = type(exc).__name__
+                continue
+            if response.status_code == 200:
+                if isinstance(payload, dict):
+                    job, trouble = payload, ""
+                continue
+            code, msg = extract_error_message(response)
+            if response.status_code in TRANSIENT_STATUSES:
+                trouble = f"HTTP {response.status_code}"
+                delay = retry_delay_s(response, interval)
+                continue
+            raise VideoJobError(
+                f"OpenGateway video job '{video_id}' status check failed "
+                f"(HTTP {response.status_code}: {msg.rstrip('.')})",
+                code or f"http_{response.status_code}",
+                video_id,
+            )
+
+    def _save_job_video(
+        self, base_url: str, headers: dict[str, str], job: dict[str, Any], video_id: str
+    ) -> str:
+        """Download a finished job's video into Hermes' cache, retrying transient failures."""
+        trouble = "no content was downloadable"
+        for attempt in range(_VIDEO_DOWNLOAD_ATTEMPTS):
+            response = None
+            try:
+                response, saved = self._download_once(base_url, headers, job, video_id)
+                if saved is not None:
+                    return str(saved)
+            except (httpx.HTTPError, OSError) as exc:
+                trouble = f"download failed: {type(exc).__name__}"
+            except ValueError as exc:
+                trouble = f"download failed: {exc}"
+                break
+            else:
+                if response is not None and response.status_code != 200:
+                    trouble = f"download failed: HTTP {response.status_code}"
+                if response is None or response.status_code not in TRANSIENT_STATUSES:
+                    break
+            if attempt < _VIDEO_DOWNLOAD_ATTEMPTS - 1:
+                time.sleep(retry_delay_s(response, self._download_backoff_s * 2**attempt))
+        raise VideoJobError(
+            f"OpenGateway video job '{video_id}' completed but {trouble}", "download_failed", video_id
+        )
+
+    def _download_once(
+        self, base_url: str, headers: dict[str, str], job: dict[str, Any], video_id: str
+    ) -> tuple[Optional[httpx.Response], Any]:
+        """Try ``/content``, then a URL in the job. Returns ``(content response, saved path or None)``."""
+        response = None
+        if video_id:
+            content_url = f"{base_url}/videos/{quote(video_id, safe='')}/content"
+            # follow_redirects=False so Bearer auth is never forwarded to a redirected
+            # third-party object-storage URL.
+            response = httpx.get(
+                content_url, headers=headers, follow_redirects=False, timeout=_VIDEO_HTTP_TIMEOUT
+            )
+            if response.status_code in _REDIRECT_STATUSES:
+                location = str(response.headers.get("location") or "").strip()
+                if not location:
+                    raise VideoJobError(
+                        f"OpenGateway video content redirect missing Location for '{video_id}'",
+                        "empty_response",
+                        video_id,
+                    )
+                return response, self._save_remote(urljoin(content_url, location), video_id)
+            if response.status_code == 200 and response.content:
+                return response, save_bytes_video(
+                    response.content, prefix="opengateway", extension="mp4"
+                )
+        direct_url = str(job.get("url") or job.get("video_url") or "").strip()
+        if direct_url:
+            return response, self._save_remote(direct_url, video_id)
+        return response, None
+
+    @staticmethod
+    def _save_remote(url: str, video_id: str) -> Any:
+        if not is_safe_remote_url(url):
+            raise VideoJobError(
+                f"OpenGateway video URL failed SSRF safety check: {redact_url(url)}",
+                "unsafe_url",
+                video_id,
+            )
+        return save_url_video(url, prefix="opengateway")

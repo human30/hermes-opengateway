@@ -1,5 +1,5 @@
 name: opengateway
-version: 0.3.0
+version: 0.3.1
 description: "Unified OpenGateway plugin for Hermes Agent: LLM, TTS, STT, image generation/editing, video generation, Decisions API, embeddings, credits, and model catalog"
 author: human30
 provides_model_providers:
@@ -16,7 +16,6 @@ config_schema:
     env: OPENGATEWAY_API_KEY
     label: OpenGateway API Key
     description: "API key from https://opengateway.ai — automatically enables OpenGateway LLM, TTS, STT, image, video, decisions, embeddings, and credits."
-    required: true
   base_url:
     type: str
     default: "https://apis.opengateway.ai/v1"

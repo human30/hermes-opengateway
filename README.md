@@ -4,11 +4,11 @@ Unified [OpenGateway](https://opengateway.ai) plugin for [Hermes Agent](https://
 
 Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway capabilities — **including automatic LLM endpoint registration** — under a single plugin and provider name (`opengateway`):
 
-- **LLM Provider** (`llm_provider/`, via `provides_model_providers`) — automatically registers `opengateway` in Hermes' model picker and `hermes status`, dynamically listing active chat models from `GET /v1/models` (filtering out TTS/STT/image/video/decision/embedding-only models).
+- **LLM Provider** (`llm_provider/`, via `provides_model_providers`) — automatically registers `opengateway` in Hermes' model picker and `hermes status`, listing every model from `GET /v1/models` that has not been retired and that Hermes can chat with (TTS/STT/image/video/decision/embedding-only models are left out). Models that OpenGateway serves only on `/v1/responses`, such as `openai/gpt-6.3-astra`, use the Responses API automatically. Needs Hermes 1.1.0 or later; on older versions everything else still works.
 - **TTS** (`tts.provider: opengateway`) — `POST /v1/audio/speech` (`sionic-ai/qwen3-tts-1.7b`), sends `language` explicitly (unlike Hermes' built-in `openai` TTS which sends `lang_code`).
 - **STT** (`stt.provider: opengateway`) — `POST /v1/audio/transcriptions` (`sionic-ai/qwen3-asr-1.7b`).
 - **Image Generation & Editing** (`image_gen.provider: opengateway`) — `POST /v1/images/generations` and `POST /v1/images/edits` (supports active Flux, SenseNova, GPT Image, Gemini Image, and MiniMax Image models).
-- **Video Generation** (`video_gen.provider: opengateway`) — `POST /v1/videos` → poll → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`). Redirect downloads strip `Authorization` and enforce SSRF checks.
+- **Video Generation** (`video_gen.provider: opengateway`) — `POST /v1/videos` → poll → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`). Renders at 480p, 768p or 2K. A brief API error does not lose a paid video: status checks and the download are retried, and if a job still cannot be fetched the error names it, so `hermes opengateway video <job-id>` can get it later. Redirect downloads strip `Authorization` and enforce SSRF checks.
 - **Decisions API tool** (`opengateway_decide`) — `POST /v1/decisions` (`sionic-ai/decider-4b` text, `sionic-ai/jev-omni` text/image/video frames).
 - **Embeddings tool** (`opengateway_embed`) — `POST /v1/embeddings` (`sionic-ai/comsat-embed-ko-8b-preview`), supporting direct embeddings, `output_path` saving (write-safety guarded), and `query` + `documents` cosine-similarity ranking.
 - **Account & Catalog tools** — `opengateway_credits` (`GET /v1/credits`), `opengateway_models` (`GET /v1/models`), and `opengateway_generation_cost` (`GET /v1/generation`).
@@ -44,6 +44,7 @@ Check status and available models at any time:
 hermes opengateway status
 hermes opengateway models --endpoint chat_completions
 hermes opengateway models --public
+hermes opengateway video <job-id>   # download the video of a job that was already submitted
 ```
 
 In chat sessions, `/opengateway` displays a read-only balance and capability summary (it refuses API keys pasted into chat so secrets never enter transcripts).
@@ -61,6 +62,14 @@ Base URL resolves from `providers.opengateway.base_url`, `plugins.entries.openga
 *(For the companion LLM provider `opengateway`, `OPENGATEWAY_API_KEY` is checked first, then any existing `providers.opengateway` entry.)*
 
 > **Model allowlists**: If your OpenGateway API key restricts allowed models, ensure the models you call (e.g. `sionic-ai/qwen3-tts-1.7b`, `sionic-ai/qwen3-asr-1.7b`, `sionic-ai/flux-3-image-klein`, `minimax/MiniMax-H3`, `sionic-ai/decider-4b`, `sionic-ai/jev-omni`, `sionic-ai/comsat-embed-ko-8b-preview`) are enabled in the OpenGateway console.
+
+## Multiple Profiles
+
+A profile uses only its own key. When one gateway serves several profiles, a profile without an OpenGateway key has no OpenGateway access; it never falls back to the key of the profile that started the gateway.
+
+## Local Files
+
+Images are checked by content before upload, so a key or `.env` file is refused whatever it is named. Speech-to-text refuses text files and credential files. Paths may start with `~`.
 
 ## Provider Configuration
 
@@ -85,6 +94,8 @@ stt:
 
 image_gen:
   provider: opengateway
+  # Hermes stores the model picked in `hermes tools` as image_gen.model, and that one
+  # wins over image_gen.opengateway.model. Remove it to use the setting below.
   opengateway:
     model: sionic-ai/flux-3-image-klein
 
@@ -99,10 +110,10 @@ video_gen:
 | Tool | Endpoint | Notes |
 | --- | --- | --- |
 | `opengateway_decide` | `POST /v1/decisions` | Supports `noul`, `choice`, `score` (1–64 questions). Auto-selects `sionic-ai/jev-omni` when `images` or `videos` are supplied. Enforces 20 MiB per item / 32 MiB combined. |
-| `opengateway_embed` | `POST /v1/embeddings` | Direct mode (`input`) or ranking mode (`query` + `documents` cosine similarity). Supports `input_type` (`document`/`query`), optional `dimensions`, and write-guarded `output_path`. |
+| `opengateway_embed` | `POST /v1/embeddings` | Direct mode (`input`) or ranking mode (`query` + `documents` cosine similarity). Supports `input_type` (`document`/`query`), optional `dimensions`, and write-guarded `output_path`. Splits more than 128 inputs over several requests. Raw vectors are returned only with `include_vectors: true`. |
 | `opengateway_credits` | `GET /v1/credits` | Free balance, model credits, and key spending-limit lookup. |
-| `opengateway_models` | `GET /v1/models` | 5-minute cached catalog (key-scoped by default, or `scope: "public"`), filterable by `endpoint`, modalities, `search`, and `include_retired`. |
-| `opengateway_generation_cost` | `GET /v1/generation` | Free confirmed USD ledger lookup; retries briefly on `generation_pending`. |
+| `opengateway_models` | `GET /v1/models` | 5-minute cached catalog (key-scoped by default, or `scope: "public"`), filterable by `endpoint`, modalities, `search`, and `include_retired`. Context window and prices are included when at most 20 models match, or with `details: true`. |
+| `opengateway_generation_cost` | `GET /v1/generation` | Free confirmed USD ledger lookup; retries briefly while a new charge is not recorded yet. |
 
 ## License
 

@@ -19,6 +19,7 @@ if __package__:
         resolve_endpoint_with_source,
         save_api_key,
     )
+    from .providers import OpenGatewayVideoGenProvider
 else:
     from client import (
         DEFAULT_TIMEOUT,
@@ -29,6 +30,7 @@ else:
         resolve_endpoint_with_source,
         save_api_key,
     )
+    from providers import OpenGatewayVideoGenProvider
 
 _ENDPOINT_LABELS = (
     ("chat_completions", "LLM chat"),
@@ -40,6 +42,22 @@ _ENDPOINT_LABELS = (
     ("decisions", "Decisions"),
     ("embeddings", "Embeddings"),
 )
+
+
+_LLM_MISSING = (
+    "LLM provider 'opengateway' is not loaded: it needs Hermes 1.1.0 or later with this plugin enabled. "
+    "TTS, STT, image, video and the tools work without it."
+)
+
+
+def _llm_provider_loaded() -> bool:
+    """Whether Hermes loaded the companion ``llm_provider`` (Hermes before 1.1.0 ignores it)."""
+    try:
+        from providers import get_provider_profile
+
+        return get_provider_profile("opengateway") is not None
+    except Exception:
+        return False
 
 
 def _fetch_credits(base_url: str, key: str) -> dict[str, Any]:
@@ -152,7 +170,10 @@ def _cmd_login(args: Any) -> int:
         models=models,
     ):
         print(line)
-    print("LLM provider 'opengateway' is registered automatically (e.g. `/model opengateway:<model>`).")
+    if _llm_provider_loaded():
+        print("LLM provider 'opengateway' is registered automatically (e.g. `/model opengateway:<model>`).")
+    else:
+        print(_LLM_MISSING)
     return 0
 
 
@@ -179,6 +200,16 @@ def _cmd_status(args: Any) -> int:
     ):
         print(line)
     return 0 if not err else 1
+
+
+def _cmd_video(args: Any) -> int:
+    try:
+        path = OpenGatewayVideoGenProvider().fetch_job(str(getattr(args, "job_id", "") or ""))
+    except Exception as exc:
+        print(f"Could not fetch the video: {exc}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
 
 
 def _cmd_models(args: Any) -> int:
@@ -224,6 +255,10 @@ def setup_cli(parser: Any) -> None:
     p_models.add_argument("--public", action="store_true", help="Browse the full public catalog instead of key-allowed models")
     p_models.set_defaults(func=_cmd_models)
 
+    p_video = sub.add_parser("video", help="Download the video of a job that was already submitted")
+    p_video.add_argument("job_id", help="Job id from the video_generate error message")
+    p_video.set_defaults(func=_cmd_video)
+
     parser.set_defaults(func=handle_cli)
 
 
@@ -233,6 +268,8 @@ def handle_cli(args: Any) -> int:
         return _cmd_login(args)
     if action == "models":
         return _cmd_models(args)
+    if action == "video":
+        return _cmd_video(args)
     return _cmd_status(args)
 
 

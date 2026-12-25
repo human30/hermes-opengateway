@@ -19,8 +19,9 @@ if __package__:
         auth_headers,
         extract_error_message,
         fetch_models,
-        load_media_data_url,
+        load_image_data_url,
         resolve_endpoint,
+        retry_delay_s,
     )
 else:
     from client import (
@@ -31,8 +32,9 @@ else:
         auth_headers,
         extract_error_message,
         fetch_models,
-        load_media_data_url,
+        load_image_data_url,
         resolve_endpoint,
+        retry_delay_s,
     )
 
 DEFAULT_DECISION_TEXT_MODEL = "sionic-ai/decider-4b"
@@ -44,6 +46,13 @@ _MAX_DECISION_IMAGES = 8
 _MAX_DECISION_VIDEOS = 1
 _MAX_VIDEO_FRAMES = 16
 _VALID_QUESTION_TYPES = frozenset({"noul", "choice", "score"})
+# POST /v1/embeddings takes at most this many inputs per request.
+_MAX_EMBED_INPUTS = 128
+_MAX_RANKINGS_RETURNED = 128
+_MAX_EMBED_PREVIEWS = 32
+# Above this many matches, opengateway_models returns IDs and endpoints only.
+_MAX_DETAILED_MODELS = 20
+_GENERATION_RETRY_CODES = frozenset({"generation_pending", "generation_not_found"})
 
 
 def check_opengateway_available() -> bool:
@@ -206,8 +215,8 @@ EMBED_SCHEMA: dict[str, Any] = {
             "include_vectors": {
                 "type": "boolean",
                 "description": (
-                    "Include full raw float vectors in the tool response. Defaults to false for "
-                    "query+documents, output_path, or >4 inputs; true for small direct input calls."
+                    "Include full raw float vectors in the tool response (default: false). One "
+                    "4096-dim vector is about 90,000 characters, so prefer output_path."
                 ),
             },
         },
@@ -231,7 +240,8 @@ MODELS_SCHEMA: dict[str, Any] = {
     "description": (
         "List and filter OpenGateway models from GET /v1/models (cached 5 min). "
         "Defaults to scope='key' (models allowed for the active API key); pass scope='public' "
-        "to browse the full catalog."
+        "to browse the full catalog. Modalities, context window and pricing are included when "
+        "at most 20 models match, or with details=true."
     ),
     "parameters": {
         "type": "object",
@@ -265,6 +275,10 @@ MODELS_SCHEMA: dict[str, Any] = {
                 "type": "boolean",
                 "description": "Include retired models (default: false).",
             },
+            "details": {
+                "type": "boolean",
+                "description": "Include modalities, context window and pricing however many models match (default: false).",
+            },
         },
     },
 }
@@ -273,7 +287,7 @@ GENERATION_COST_SCHEMA: dict[str, Any] = {
     "name": "opengateway_generation_cost",
     "description": (
         "Look up confirmed ledger charge (USD) and token usage for a generation ID via "
-        "GET /v1/generation?id=<id> (free, read-only). Retries briefly on generation_pending."
+        "GET /v1/generation?id=<id> (free, read-only). Retries briefly while a new charge is not recorded yet."
     ),
     "parameters": {
         "type": "object",
@@ -284,7 +298,7 @@ GENERATION_COST_SCHEMA: dict[str, Any] = {
             },
             "wait_for_settlement": {
                 "type": "boolean",
-                "description": "Retry up to 3 times honoring Retry-After when status is 404 generation_pending (default: true).",
+                "description": "Retry up to 3 times honoring Retry-After on 404 generation_pending or generation_not_found (default: true).",
             },
         },
         "required": ["generation_id"],
@@ -361,7 +375,7 @@ def handle_decide(args: dict[str, Any], **kwargs: Any) -> str:
         if raw_images:
             encoded_images: list[str] = []
             for ref in raw_images:
-                data_url, nbytes = load_media_data_url(str(ref), max_bytes=MAX_SINGLE_MEDIA_BYTES)
+                data_url, nbytes = load_image_data_url(str(ref), max_bytes=MAX_SINGLE_MEDIA_BYTES)
                 total_bytes += nbytes
                 if total_bytes > MAX_TOTAL_MEDIA_BYTES:
                     return _json_err(
@@ -387,7 +401,7 @@ def handle_decide(args: dict[str, Any], **kwargs: Any) -> str:
                     )
                 enc_frames: list[str] = []
                 for frame in frames:
-                    data_url, nbytes = load_media_data_url(str(frame), max_bytes=MAX_SINGLE_MEDIA_BYTES)
+                    data_url, nbytes = load_image_data_url(str(frame), max_bytes=MAX_SINGLE_MEDIA_BYTES)
                     total_bytes += nbytes
                     if total_bytes > MAX_TOTAL_MEDIA_BYTES:
                         return _json_err(
@@ -437,6 +451,36 @@ def handle_decide(args: dict[str, Any], **kwargs: Any) -> str:
 
 
 def _call_embeddings(
+    base_url: str,
+    key: str,
+    *,
+    model: str,
+    texts: list[str],
+    input_type: str,
+    dimensions: Any = None,
+) -> tuple[list[list[float]], dict[str, Any]]:
+    """Embed ``texts`` in order, in as many requests as the API's input limit needs."""
+    vectors: list[list[float]] = []
+    usage: dict[str, Any] = {}
+    for start in range(0, len(texts), _MAX_EMBED_INPUTS):
+        batch = texts[start : start + _MAX_EMBED_INPUTS]
+        batch_vectors, batch_usage = _call_embeddings_batch(
+            base_url, key, model=model, texts=batch, input_type=input_type, dimensions=dimensions
+        )
+        if len(batch_vectors) != len(batch):
+            raise RuntimeError(
+                f"OpenGateway /embeddings returned {len(batch_vectors)} vectors for {len(batch)} inputs"
+            )
+        vectors.extend(batch_vectors)
+        for name, value in batch_usage.items():
+            if isinstance(value, (int, float)) and isinstance(usage.get(name, 0), (int, float)):
+                usage[name] = usage.get(name, 0) + value
+            else:
+                usage.setdefault(name, value)
+    return vectors, usage
+
+
+def _call_embeddings_batch(
     base_url: str,
     key: str,
     *,
@@ -515,11 +559,6 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
             d_vecs, d_usage = _call_embeddings(
                 base_url, key, model=model, texts=docs, input_type="document", dimensions=dimensions
             )
-            if len(q_vecs) != 1 or len(d_vecs) != len(docs):
-                return _json_err(
-                    f"Unexpected embedding count (query={len(q_vecs)}, docs={len(d_vecs)}, expected=1,{len(docs)})",
-                    code="invalid_response",
-                )
             q_vec = q_vecs[0]
             rankings = []
             for idx, (doc, d_vec) in enumerate(zip(docs, d_vecs)):
@@ -538,9 +577,14 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
             out: dict[str, Any] = {
                 "model": model,
                 "dimensions": len(q_vec),
-                "rankings": rankings,
+                "rankings": rankings[:_MAX_RANKINGS_RETURNED],
                 "usage": total_usage,
             }
+            if len(rankings) > _MAX_RANKINGS_RETURNED:
+                out["note"] = (
+                    f"Showing the best {_MAX_RANKINGS_RETURNED} of {len(rankings)} documents; "
+                    "output_path saves the full ranking."
+                )
             if output_path:
                 saved = _write_json_file(
                     output_path,
@@ -578,10 +622,6 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
         vectors, usage = _call_embeddings(
             base_url, key, model=model, texts=texts, input_type=input_type, dimensions=dimensions
         )
-        include_vectors = args.get("include_vectors")
-        if include_vectors is None:
-            include_vectors = (not output_path) and len(vectors) <= 4
-
         out = {
             "model": model,
             "input_type": input_type,
@@ -601,7 +641,7 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
                     "usage": usage,
                 },
             )
-        if include_vectors:
+        if args.get("include_vectors") is True:
             out["embeddings"] = [
                 {"index": i, "embedding": vec} for i, vec in enumerate(vectors)
             ]
@@ -613,8 +653,10 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
                     "norm": round(_vector_norm(vec), 6),
                     "preview": [round(x, 6) for x in vec[:8]],
                 }
-                for i, vec in enumerate(vectors)
+                for i, vec in enumerate(vectors[:_MAX_EMBED_PREVIEWS])
             ]
+            if not output_path:
+                out["note"] = "Previews only; pass output_path to save the full vectors."
         return _json_ok(out)
     except Exception as exc:
         return _json_err(f"OpenGateway embedding failed: {exc}", code="request_failed")
@@ -684,7 +726,15 @@ def handle_models(args: dict[str, Any], **kwargs: Any) -> str:
             }
         )
 
-    return _json_ok({"scope": scope, "count": len(filtered), "models": filtered})
+    out: dict[str, Any] = {"scope": scope, "count": len(filtered)}
+    if len(filtered) > _MAX_DETAILED_MODELS and args.get("details") is not True:
+        filtered = [{"id": m["id"], "status": m["status"], "endpoints": m["endpoints"]} for m in filtered]
+        out["note"] = (
+            "IDs and endpoints only. Narrow the list with endpoint, search or a modality "
+            "to see context windows and prices, or pass details=true."
+        )
+    out["models"] = filtered
+    return _json_ok(out)
 
 
 def handle_generation_cost(args: dict[str, Any], **kwargs: Any) -> str:
@@ -714,15 +764,10 @@ def handle_generation_cost(args: dict[str, Any], **kwargs: Any) -> str:
             code, msg = extract_error_message(response)
             if (
                 response.status_code == 404
-                and code == "generation_pending"
+                and code in _GENERATION_RETRY_CODES
                 and attempt < max_attempts - 1
             ):
-                retry_raw = response.headers.get("Retry-After", "2")
-                try:
-                    delay = min(10.0, max(0.0, float(retry_raw)))
-                except ValueError:
-                    delay = 2.0
-                time.sleep(delay)
+                time.sleep(retry_delay_s(response, 2.0, cap=10.0))
                 continue
             return _json_err(
                 f"OpenGateway /generation HTTP {response.status_code}: {msg}",
