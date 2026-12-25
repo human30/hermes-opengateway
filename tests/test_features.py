@@ -209,12 +209,11 @@ def test_usage_shows_balance_credits_and_key_limits(llm, monkeypatch: pytest.Mon
     usage = llm.profile.fetch_account_usage(base_url="https://og.example.com")
     assert llm.requests == ["https://og.example.com/v1/credits"]
     assert [(w.label, w.used_percent, w.reset_at) for w in usage.windows] == [
-        ("Monthly key limit", 20.0, datetime(2027, 1, 1, tzinfo=timezone.utc))
+        ("Monthly key limit $40.00 of $50.00", 20.0, datetime(2027, 1, 1, tzinfo=timezone.utc))
     ]
     assert usage.details == (
         "Balance: $12.34 available",
         "Credit for deepseek/*: $5.00 left, expires 2026-12-31",
-        "Monthly key limit: $10.00 of $50.00 spent",
     )
     assert usage.unavailable_reason is None
 
@@ -232,6 +231,46 @@ def test_usage_reports_a_suspended_key_and_ignores_limits_that_are_not_enforced(
     usage = llm.profile.fetch_account_usage(api_key="k")
     assert usage.windows == ()
     assert usage.details == ("Balance: -$0.50 available", "API key: suspended (insufficient balance)")
+
+
+@pytest.mark.parametrize(
+    ("full", "available", "expected"),
+    [
+        (50, 12.5, ("Balance $12.50 of $50.00", 75.0)),
+        ("50", 12.5, ("Balance $12.50 of $50.00", 75.0)),
+        (10, 12.5, ("Balance $12.50 of $10.00", 0.0)),  # More than full after a larger top-up.
+        (50, 0, ("Balance $0.00 of $50.00", 100.0)),
+        (50, -0.5, ("Balance -$0.50 of $50.00", 100.0)),
+        (0, 12.5, None),
+        (-5, 12.5, None),
+        (True, 12.5, None),
+        ("much", 12.5, None),
+        (float("nan"), 12.5, None),
+        (None, 12.5, None),
+        (50, None, None),
+    ],
+)
+def test_balance_is_a_gauge_only_against_the_amount_the_user_set(
+    llm, monkeypatch: pytest.MonkeyPatch, full, available, expected
+):
+    _stub_usage_types(monkeypatch)
+    llm.settings["full_balance_usd"] = full
+    llm.replies["credits"] = {"currency": "USD", "available_balance": available}
+    usage = llm.profile.fetch_account_usage(api_key="k")
+    assert [(w.label, w.used_percent) for w in usage.windows] == ([expected] if expected else [])
+
+
+def test_balance_gauge_stands_beside_key_limits_and_needs_dollars(llm, monkeypatch: pytest.MonkeyPatch):
+    _stub_usage_types(monkeypatch)
+    llm.settings["full_balance_usd"] = 24.68
+    llm.replies["credits"] = CREDITS
+    usage = llm.profile.fetch_account_usage(api_key="k")
+    assert [(w.label, w.used_percent) for w in usage.windows] == [
+        ("Balance $12.34 of $24.68", 50.0),
+        ("Monthly key limit $40.00 of $50.00", 20.0),
+    ]
+    llm.replies["credits"] = {**CREDITS, "currency": "KRW"}
+    assert len(llm.profile.fetch_account_usage(api_key="k").windows) == 1
 
 
 def test_usage_says_when_the_key_is_refused(llm, monkeypatch: pytest.MonkeyPatch):
