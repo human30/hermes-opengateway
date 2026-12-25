@@ -7,6 +7,7 @@ Uses only public Hermes APIs.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://apis.opengateway.ai/v1"
 CATALOG_LOOKUP_TTL_S = 300.0
 CATALOG_LOOKUP_TIMEOUT_S = 5.0
+BALANCE_TTL_S = 45.0
+BALANCE_TIMEOUT_S = 8.0
 
 # Models that OpenGateway serves on /v1/responses only (catalog of 2026-12-25). Hermes
 # asks for a model's wire without network access, so a saved model must be known from
@@ -48,6 +51,8 @@ _catalog_seen: set[str] = set()
 _endpoints: dict[str, frozenset[str]] = {}
 _context_windows: dict[str, int] = {}
 _efforts: dict[str, tuple[str, ...]] = {}
+# When and what each account's balance was last read as, by a hash of its key and address.
+_balances: dict[str, tuple[float, str | None]] = {}
 
 # A router ID that picks one of two tiers per request. OpenGateway serves it but leaves it
 # out of /v1/models: https://opengateway.ai/docs/gateway/ultrafast
@@ -239,6 +244,20 @@ def _money(value: Any) -> str:
     except (TypeError, ValueError):
         return "unknown"
     return f"-${-amount:,.2f}" if amount < 0 else f"${amount:,.2f}"
+
+
+def _spendable(data: Any) -> str | None:
+    """The amount a ``/v1/credits`` reply says can be spent, such as ``$12.34``, or None when it says none."""
+    if not isinstance(data, dict) or str(data.get("currency") or "USD").upper() != "USD":
+        return None
+    raw = data.get("available_balance")
+    if isinstance(raw, bool):
+        return None
+    try:
+        amount = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return _money(amount) if math.isfinite(amount) else None
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -435,6 +454,28 @@ class OpenGatewayProfile(ProviderProfile):
             details=tuple(lines),
             unavailable_reason=problem,
         )
+
+    def balance_text(self) -> str | None:
+        """What this profile's key can spend, such as ``$12.34``, or None when that can't be read now.
+
+        For the Desktop half, of which several windows can ask at once: an answer is reused for
+        45 seconds. A failed read is None, never an older amount.
+        """
+        resolved = self.resolve_api_key_secret()
+        if not resolved:
+            return None
+        url = f"{self._effective_base_url()}/credits"
+        account = hashlib.sha256(f"{url}\n{resolved[0]}".encode()).hexdigest()
+        read_at, text = _balances.get(account, (-math.inf, None))
+        if time.monotonic() - read_at < BALANCE_TTL_S:
+            return text
+        try:
+            text = _spendable(self._get_json(url, resolved[0], timeout=BALANCE_TIMEOUT_S))
+        except Exception as exc:
+            logger.debug("OpenGateway: the balance could not be read: %s", type(exc).__name__)
+            text = None
+        _balances[account] = (time.monotonic(), text)
+        return text
 
     def resolve_api_key_secret(self) -> tuple[str, str] | None:
         direct = _get_env_prefer_dotenv("OPENGATEWAY_API_KEY")

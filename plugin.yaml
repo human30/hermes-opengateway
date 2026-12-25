@@ -1,5 +1,5 @@
 name: opengateway
-version: 0.5.0
+version: 0.6.0
 description: "Unified OpenGateway plugin for Hermes Agent: LLM, TTS, STT, image generation/editing, video generation, web search, Decisions API, embeddings, credits, and model catalog"
 author: human30
 provides_model_providers:

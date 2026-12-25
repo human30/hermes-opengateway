@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import sys
@@ -459,3 +460,111 @@ def test_image_options_and_fallbacks_come_from_the_config(monkeypatch: pytest.Mo
         "output_format": "webp",
         "output_compression": "0",
     }
+
+
+# --- The balance in Hermes Desktop's model list ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        (CREDITS, "$12.34"),
+        ({"available_balance": 1234.5}, "$1,234.50"),
+        ({"available_balance": 0}, "$0.00"),
+        ({"available_balance": -0.5}, "-$0.50"),
+        ({"available_balance": 5, "currency": "KRW"}, None),
+        ({"available_balance": None}, None),
+        ({"available_balance": True}, None),
+        ({"available_balance": "NaN"}, None),
+        ({}, None),
+        ([], None),
+        (urllib.error.HTTPError("u", 401, "no", {}, None), None),
+        (TimeoutError("slow"), None),
+    ],
+)
+def test_the_balance_is_an_amount_or_nothing(llm, reply, text):
+    llm.replies["credits"] = reply
+    assert llm.profile.balance_text() == text
+
+
+def test_a_balance_is_reused_for_a_short_time_and_a_failed_read_clears_it(llm, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(llm.mod.time, "monotonic", lambda: now[0])
+    llm.replies["credits"] = CREDITS
+    assert [llm.profile.balance_text() for _ in range(3)] == ["$12.34"] * 3
+    assert len(llm.requests) == 1
+
+    now[0] += llm.mod.BALANCE_TTL_S
+    llm.replies["credits"] = TimeoutError("slow")
+    assert llm.profile.balance_text() is None
+    assert llm.profile.balance_text() is None
+    assert len(llm.requests) == 2
+
+
+def test_each_key_has_its_own_balance_and_no_key_asks_nothing(llm, monkeypatch, caplog):
+    key = ["first-key"]
+    monkeypatch.setattr(
+        llm.mod, "_get_env_prefer_dotenv", lambda name: key[0] if name.endswith("API_KEY") else ""
+    )
+    llm.replies["credits"] = CREDITS
+    assert llm.profile.balance_text() == "$12.34"
+
+    key[0] = "second-key"
+    llm.replies["credits"] = {"available_balance": 3}
+    assert llm.profile.balance_text() == "$3.00"
+    key[0] = "first-key"
+    assert llm.profile.balance_text() == "$12.34"
+
+    key[0] = ""
+    assert llm.profile.balance_text() is None
+    assert len(llm.requests) == 2
+    assert not any("key" in str(entry) for entry in llm.mod._balances)
+    assert "first-key" not in caplog.text
+
+
+def _load_route(monkeypatch, profile):
+    """``dashboard/plugin_api.py`` with a stand-in for FastAPI, which CI does not install."""
+    routes = {}
+
+    class _Router:
+        def get(self, path):
+            return lambda handler: routes.setdefault(path, handler)
+
+    fastapi = types.ModuleType("fastapi")
+    fastapi.APIRouter = _Router
+    providers = types.ModuleType("providers")
+    providers.get_provider_profile = lambda name: profile if name == "opengateway" else None
+    monkeypatch.setitem(sys.modules, "fastapi", fastapi)
+    monkeypatch.setitem(sys.modules, "providers", providers)
+    source = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    exec(compile(source.read_text(), str(source), "exec"), {"__name__": "opengateway_plugin_api"})
+    return routes
+
+
+def test_the_desktop_route_answers_with_the_amount_only(monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+    ask = _load_route(monkeypatch, SimpleNamespace(balance_text=lambda: "$12.34"))["/balance"]
+    assert asyncio.run(ask()) == {"balance": "$12.34"}
+
+    def _broken():
+        raise RuntimeError("Bearer secret-key")
+
+    ask = _load_route(monkeypatch, SimpleNamespace(balance_text=_broken))["/balance"]
+    assert asyncio.run(ask()) == {"balance": None}
+    ask = _load_route(monkeypatch, None)["/balance"]
+    assert asyncio.run(ask()) == {"balance": None}
+    assert "secret-key" not in caplog.text
+
+
+def test_every_part_has_the_same_name_and_version():
+    root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((root / "dashboard" / "manifest.json").read_text())
+    desktop = (root / "desktop" / "plugin.js").read_text()
+    plugin = (root / "plugin.yaml").read_text().splitlines()
+    assert "name: opengateway" in plugin
+    assert manifest["name"] == "opengateway"
+    assert "id: 'opengateway'" in desktop
+    assert f"version: {manifest['version']}" in plugin
+    assert f"version: '{manifest['version']}'" in desktop
+    for part in (manifest["api"], manifest["entry"]):
+        assert (root / "dashboard" / part).is_file()

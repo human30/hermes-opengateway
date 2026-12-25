@@ -93,7 +93,12 @@ Images are checked by content before upload, so a key or `.env` file is refused 
 - **Context window**: taken from OpenGateway's catalog, so Hermes compacts a long chat at the right point (`moonshotai/kimi-k3-ultrafast` has 262,144 tokens here, not 1,048,576).
 - **Cost**: Hermes shows the amount OpenGateway reports for each call (`usage.cost`), including scheduled prices and long-context surcharges.
 - **`/usage`**: shows the balance, model credits and the key's spending limits.
-- **Model picker**: Hermes Desktop shows a badge such as `80% left` beside OpenGateway, with the amounts when you point at it. Hermes can draw only percentages there, so the badge needs something to measure against. One of these is enough; with both, the badge shows the one closer to its end:
+- **Balance in the model list**: Hermes Desktop can show the balance, such as `$12.34`, beside each OpenGateway model. There is nothing to set up but the switch: turn on **OpenGateway balance** in **Capabilities → Plugins** (press **Rescan** there if it is not listed yet).
+  - It is the balance of the agent whose chat is in focus, read with that agent's own key.
+  - It is read in the background from `GET /v1/credits`, which is free: every five minutes, and within a minute or so of a chat reply. The list never waits for it.
+  - When the balance can't be read, nothing is shown, not an old amount. If OpenGateway refused the key, `/usage` says so.
+  - With a remote Hermes, install the plugin on the computer that runs the Desktop app too.
+- **Percentage beside the provider name** (optional): Hermes can draw only percentages there, such as `80% left`, so it needs something to measure against. One of these is enough; with both, the badge shows the one closer to its end:
   - a daily, weekly or monthly spending limit on the API key, set in the OpenGateway console, or
   - `full_balance_usd`, the balance you count as full, such as your usual top-up. With `50` and $12.50 left, the badge says `25% left` and the tooltip `Balance $12.50 of $50.00`. It is off by default.
 
@@ -105,7 +110,7 @@ Images are checked by content before upload, so a key or `.env` file is refused 
           full_balance_usd: 50
   ```
 
-  Hermes reads the balance in the background from `GET /v1/credits`, which is free, at most every two minutes while you open the picker.
+  Hermes reads this one at most every two minutes while you open the list.
 
 When OpenGateway answers that it is too busy to start a request (`429 concurrency_limit_exceeded` or `529`), image, speech-to-text, decision, embedding and web search requests wait for `Retry-After` and try again, up to three times in total. A spent budget is reported at once.
 
