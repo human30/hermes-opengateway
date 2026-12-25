@@ -82,6 +82,35 @@ def _count_active_endpoints(models: list[dict[str, Any]]) -> Counter[str]:
     return counts
 
 
+def _format_limit_lines(credits: dict[str, Any]) -> list[str]:
+    """Describe the key's spending limits and the credits that only pay for some models."""
+    lines: list[str] = []
+    key = credits.get("key") if isinstance(credits.get("key"), dict) else {}
+    limits = key.get("spending_limit") if isinstance(key.get("spending_limit"), dict) else {}
+    effect = {
+        "hard": "requests stop at the limit",
+        "soft": "requests continue past the limit",
+        "none": "not enforced",
+    }.get(str(limits.get("enforcement") or ""), "")
+    for name in ("daily", "weekly", "monthly"):
+        window = limits.get(name)
+        if not isinstance(window, dict):
+            continue
+        parts = [f"{window.get('spent')} of {window.get('limit')} USD spent"]
+        if window.get("resets_at"):
+            parts.append(f"resets {window['resets_at']}")
+        if effect:
+            parts.append(effect)
+        lines.append(f"  Limit:    {name}, " + ", ".join(parts))
+    for credit in credits.get("model_credits") or []:
+        if not isinstance(credit, dict):
+            continue
+        models = ", ".join(str(m) for m in credit.get("models") or []) or "some models"
+        expires = f", expires {credit['expires_at']}" if credit.get("expires_at") else ""
+        lines.append(f"  Credit:   {credit.get('remaining')} USD for {models}{expires}")
+    return lines
+
+
 def _format_status_lines(
     *,
     base_url: str,
@@ -106,6 +135,7 @@ def _format_status_lines(
         cur = credits.get("currency") or "USD"
         kstatus = (credits.get("key") or {}).get("status") or "unknown"
         lines.append(f"  Balance:  {bal} {cur} (available: {avail}, key status: {kstatus})")
+        lines.extend(_format_limit_lines(credits))
     if models is not None:
         counts = _count_active_endpoints(models)
         parts = [f"{label}: {counts.get(ep, 0)}" for ep, label in _ENDPOINT_LABELS]

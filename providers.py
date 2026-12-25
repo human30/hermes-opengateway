@@ -33,7 +33,9 @@ if __package__:
         load_image_bytes,
         load_section,
         load_top_config,
+        model_list,
         models_for_endpoint,
+        post_when_free,
         redact_url,
         resolve_endpoint,
         retry_delay_s,
@@ -52,7 +54,9 @@ else:
         load_image_bytes,
         load_section,
         load_top_config,
+        model_list,
         models_for_endpoint,
+        post_when_free,
         redact_url,
         resolve_endpoint,
         retry_delay_s,
@@ -141,6 +145,7 @@ _IMAGE_ASPECT_SIZES = {
 }
 _IMAGE_SIZE_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
 _MAX_IMAGE_REFS = 16
+_IMAGE_OPTIONS = ("quality", "output_format", "background", "output_compression", "moderation")
 _FALLBACK_IMAGE_MODELS: list[dict[str, Any]] = [
     {"id": "sionic-ai/flux-3-image-klein", "display": "flux-3-image-klein", "price": "free"},
     {"id": "sionic-ai/sensenova-u1.6", "display": "sensenova-u1.6", "price": "free"},
@@ -427,7 +432,7 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
                 data["prompt"] = chosen_prompt
 
             raw, fname, mime = load_audio_bytes(file_path, max_bytes=100 * 1024 * 1024)
-            response = httpx.post(
+            response = post_when_free(
                 f"{base_url}/audio/transcriptions",
                 headers=auth_headers(key),
                 data=data,
@@ -554,8 +559,12 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
         raw_size = str(kwargs.get("size") or "").strip()
         size = raw_size if _IMAGE_SIZE_RE.match(raw_size) else _IMAGE_ASPECT_SIZES.get(aspect, "1536x1024")
         cfg = load_section("image_gen")
-        quality = str(kwargs.get("quality") or cfg.get("quality") or "").strip()
-        output_format = str(kwargs.get("output_format") or cfg.get("output_format") or "").strip()
+        options: dict[str, Any] = {}
+        for name in _IMAGE_OPTIONS:
+            value = cfg.get(name) if kwargs.get(name) in (None, "") else kwargs[name]
+            value = value.strip() if isinstance(value, str) else value
+            if value not in (None, ""):
+                options[name] = value
 
         sources: list[str] = []
         if isinstance(image_url, str) and image_url.strip():
@@ -569,15 +578,13 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
         try:
             if sources:
                 data: dict[str, str] = {"model": model, "prompt": clean_prompt, "size": size}
-                if quality:
-                    data["quality"] = quality
-                if output_format:
-                    data["output_format"] = output_format
+                # The edits endpoint has no moderation setting.
+                data.update({k: str(v) for k, v in options.items() if k != "moderation"})
                 files: list[tuple[str, tuple[str, bytes, str]]] = []
                 for ref in sources:
                     raw, fname, mime = load_image_bytes(ref)
                     files.append(("image", (fname, raw, mime)))
-                response = httpx.post(
+                response = post_when_free(
                     f"{base_url}/images/edits",
                     headers=auth_headers(key),
                     data=data,
@@ -585,12 +592,11 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
                     timeout=DEFAULT_TIMEOUT,
                 )
             else:
-                body: dict[str, Any] = {"model": model, "prompt": clean_prompt, "size": size}
-                if quality:
-                    body["quality"] = quality
-                if output_format:
-                    body["output_format"] = output_format
-                response = httpx.post(
+                body: dict[str, Any] = {"model": model, "prompt": clean_prompt, "size": size, **options}
+                fallbacks = model_list(cfg.get("fallbacks"), exclude=model)
+                if fallbacks:
+                    body["extra"] = {"fallbacks": fallbacks}
+                response = post_when_free(
                     f"{base_url}/images/generations",
                     headers=auth_headers(key),
                     json=body,
@@ -621,7 +627,7 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
                 )
 
             first = items[0]
-            out_ext = str(payload.get("output_format") or output_format or "png").strip().lower() or "png"
+            out_ext = str(payload.get("output_format") or options.get("output_format") or "png").strip().lower() or "png"
             if first.get("b64_json"):
                 saved_path = save_b64_image(str(first["b64_json"]), prefix="opengateway", extension=out_ext)
             elif first.get("url"):

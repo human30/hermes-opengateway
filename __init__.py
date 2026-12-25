@@ -1,7 +1,7 @@
 """Unified OpenGateway plugin for Hermes Agent.
 
-Registers native TTS, STT, image generation/editing, and video generation
-providers under ``"opengateway"``, pairs with the ``llm_provider`` companion
+Registers native TTS, STT, image generation/editing, video generation, and web
+search providers under ``"opengateway"``, pairs with the ``llm_provider`` companion
 model-provider for automatic LLM endpoint registration, and exposes tools for
 Decisions API, embeddings, credits, model catalog inspection, and generation
 cost lookup plus ``hermes opengateway`` / ``/opengateway`` commands.
@@ -36,6 +36,7 @@ if __package__:
         handle_generation_cost,
         handle_models,
     )
+    from .web_search import _HAS_WEB_SEARCH, OpenGatewayWebSearchProvider
 else:
     from cli import handle_cli, handle_slash_command, setup_cli
     from providers import (
@@ -61,6 +62,7 @@ else:
         handle_generation_cost,
         handle_models,
     )
+    from web_search import _HAS_WEB_SEARCH, OpenGatewayWebSearchProvider
 
 
 def register(ctx) -> None:
@@ -79,6 +81,9 @@ def register(ctx) -> None:
 
     if _HAS_VIDEO_GEN and callable(getattr(ctx, "register_video_gen_provider", None)):
         ctx.register_video_gen_provider(OpenGatewayVideoGenProvider())
+
+    if _HAS_WEB_SEARCH and callable(getattr(ctx, "register_web_search_provider", None)):
+        ctx.register_web_search_provider(OpenGatewayWebSearchProvider())
 
     if callable(getattr(ctx, "register_tool", None)):
         for name, schema, handler in (

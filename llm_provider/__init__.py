@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
+import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
@@ -40,6 +44,29 @@ _responses_only: set[str] = {
     "openai/gpt-6.3-astra",
 }
 _catalog_seen: set[str] = set()
+# Learned from the live catalog: the endpoints, context window and thinking levels of each model.
+_endpoints: dict[str, frozenset[str]] = {}
+_context_windows: dict[str, int] = {}
+_efforts: dict[str, tuple[str, ...]] = {}
+
+# A router ID that picks one of two tiers per request. OpenGateway serves it but leaves it
+# out of /v1/models: https://opengateway.ai/docs/gateway/ultrafast
+AUTOROUTE_MODEL = "deepseek/deepseek-v4.1-flash-autoroute"
+AUTOROUTE_TIERS = ("deepseek/deepseek-v4.1-flash-eco", "deepseek/deepseek-v4.1-flash-ultrafast")
+
+# OpenGateway tries at most three models per request, the requested one included.
+MAX_FALLBACK_MODELS = 2
+
+# The ``reasoning_effort`` labels in OpenGateway's documentation, weakest first.
+EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# Families without a thinking level. Sending one could turn a working chat into an error.
+_NO_EFFORT_PREFIXES = (
+    "openai/gpt-3.5",
+    "openai/gpt-4",
+    "openai/o1-mini",
+    "openai/o1-preview",
+    "sionic-ai/",
+)
 
 
 def _get_env_prefer_dotenv(name: str) -> str:
@@ -125,8 +152,8 @@ def _is_responses_only(item: dict[str, Any]) -> bool:
     )
 
 
-def _learn_wires(items: list[Any]) -> None:
-    """Remember which catalog models need the Responses API."""
+def _learn_catalog(items: list[Any]) -> None:
+    """Remember what the catalog says about each model's API, context window and thinking levels."""
     for item in items:
         if not isinstance(item, dict) or not item.get("id"):
             continue
@@ -136,6 +163,126 @@ def _learn_wires(items: list[Any]) -> None:
             _responses_only.add(model_id)
         else:
             _responses_only.discard(model_id)
+        endpoints = item.get("endpoints")
+        if isinstance(endpoints, list):
+            _endpoints[model_id] = frozenset(str(e) for e in endpoints)
+        window = item.get("context_window")
+        if type(window) is int and window > 0:
+            _context_windows[model_id] = window
+        reasoning = item.get("reasoning")
+        efforts = reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
+        if isinstance(efforts, list) and efforts:
+            _efforts[model_id] = tuple(str(e).strip().lower() for e in efforts)
+        else:
+            _efforts.pop(model_id, None)
+    if all(tier in _catalog_seen for tier in AUTOROUTE_TIERS):
+        _catalog_seen.add(AUTOROUTE_MODEL)
+        windows = [_context_windows[tier] for tier in AUTOROUTE_TIERS if tier in _context_windows]
+        if windows:
+            _context_windows[AUTOROUTE_MODEL] = min(windows)
+
+
+def _llm_ids(items: list[Any]) -> list[str]:
+    """IDs Hermes can chat with, plus the autoroute ID when both of its tiers are among them."""
+    ids = [str(item["id"]) for item in items if _is_llm(item)]
+    if AUTOROUTE_MODEL not in ids and all(tier in ids for tier in AUTOROUTE_TIERS):
+        ids.insert(ids.index(AUTOROUTE_TIERS[1]) + 1, AUTOROUTE_MODEL)
+    return ids
+
+
+def _plugin_settings() -> dict[str, Any]:
+    """``plugins.entries.opengateway.settings`` from Hermes config, or ``{}``."""
+    node: Any = _load_hermes_config()
+    for part in ("plugins", "entries", "opengateway", "settings"):
+        node = node.get(part) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _fallback_models(model: str) -> list[str]:
+    """The configured ``fallback_models`` that can stand in for ``model``, at most two."""
+    raw = _plugin_settings().get("fallback_models")
+    names = raw.split(",") if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    wire = "responses" if model in _responses_only else "chat_completions"
+    picked: list[str] = []
+    for name in (str(n).strip() for n in names):
+        if not name or name == model or name in picked:
+            continue
+        served = _endpoints.get(name)
+        if wire not in served if served is not None else wire != "responses" and name in _responses_only:
+            continue
+        picked.append(name)
+    return picked[:MAX_FALLBACK_MODELS]
+
+
+def _wire_effort(model: str, reasoning_config: Any) -> str:
+    """The ``reasoning_effort`` for the thinking level the user chose, or ``""`` to send none."""
+    if not isinstance(reasoning_config, dict) or model.startswith(_NO_EFFORT_PREFIXES):
+        return ""
+    off = reasoning_config.get("enabled") is False
+    effort = "none" if off else str(reasoning_config.get("effort") or "").strip().lower()
+    if effort not in EFFORT_LEVELS:
+        return ""
+    levels = _efforts.get(model)
+    if not levels or effort in levels:
+        return effort
+    if effort == "none":
+        return ""
+    # Take the nearest weaker level, so that a level the model lacks never costs more.
+    known = [level for level in EFFORT_LEVELS if level in levels and level != "none"]
+    weaker = [level for level in known if EFFORT_LEVELS.index(level) < EFFORT_LEVELS.index(effort)]
+    return weaker[-1] if weaker else known[0] if known else ""
+
+
+def _money(value: Any) -> str:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return "unknown"
+    return f"-${-amount:,.2f}" if amount < 0 else f"${amount:,.2f}"
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _usage_parts(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Turn a ``/v1/credits`` reply into limit windows and text lines for ``/usage``."""
+    lines = [f"Balance: {_money(data.get('available_balance'))} available"]
+    for credit in data.get("model_credits") or []:
+        if not isinstance(credit, dict):
+            continue
+        models = ", ".join(str(m) for m in credit.get("models") or []) or "some models"
+        expires = _parse_time(credit.get("expires_at"))
+        until = f", expires {expires:%Y-%m-%d}" if expires else ""
+        lines.append(f"Credit for {models}: {_money(credit.get('remaining'))} left{until}")
+    key = data.get("key") if isinstance(data.get("key"), dict) else {}
+    if key.get("status") and key["status"] != "active":
+        reason = str(key.get("suspension_reason") or "").replace("_", " ")
+        lines.append(f"API key: {key['status']}{f' ({reason})' if reason else ''}")
+    windows: list[dict[str, Any]] = []
+    limits = key.get("spending_limit") if isinstance(key.get("spending_limit"), dict) else {}
+    if limits.get("enforcement") != "none":
+        for name in ("daily", "weekly", "monthly"):
+            window = limits.get(name)
+            if not isinstance(window, dict):
+                continue
+            try:
+                limit, spent = float(window["limit"]), float(window["spent"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            windows.append(
+                {
+                    "label": f"{name.capitalize()} key limit",
+                    "used_percent": min(100.0, 100.0 * spent / limit) if limit > 0 else 100.0,
+                    "reset_at": _parse_time(window.get("resets_at")),
+                }
+            )
+            lines.append(f"{name.capitalize()} key limit: {_money(spent)} of {_money(limit)} spent")
+    return windows, lines
 
 
 def _is_llm(item: Any) -> bool:
@@ -179,14 +326,88 @@ class OpenGatewayProfile(ProviderProfile):
         model_id = (model or "").strip()
         if model_id in _responses_only:
             return "codex_responses"
-        if api_key and model_id and model_id not in _catalog_seen:
-            now = time.monotonic()
-            if now >= self._next_catalog_lookup:
-                self._next_catalog_lookup = now + CATALOG_LOOKUP_TTL_S
-                self.fetch_models(api_key=api_key, timeout=CATALOG_LOOKUP_TIMEOUT_S)
-                if model_id in _responses_only:
-                    return "codex_responses"
+        if api_key and model_id:
+            self._look_up(model_id, api_key=api_key)
+            if model_id in _responses_only:
+                return "codex_responses"
         return None
+
+    def _look_up(self, model_id: str, *, api_key: str, base_url: str | None = None) -> None:
+        """Fetch the catalog when ``model_id`` is not known from it, once per five minutes."""
+        now = time.monotonic()
+        if not model_id or model_id in _catalog_seen or now < self._next_catalog_lookup:
+            return
+        self._next_catalog_lookup = now + CATALOG_LOOKUP_TTL_S
+        self.fetch_models(api_key=api_key, base_url=base_url, timeout=CATALOG_LOOKUP_TIMEOUT_S)
+
+    def live_context_length(self, model: str, *, api_key: str = "", base_url: str = "") -> int | None:
+        """The context window in OpenGateway's catalog; None leaves Hermes' own estimate."""
+        model_id = (model or "").strip()
+        self._look_up(model_id, api_key=api_key, base_url=base_url or None)
+        return _context_windows.get(model_id)
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        """Thinking levels the catalog lists for ``model``; None when it lists none."""
+        return _efforts.get((model or "").strip())
+
+    def build_api_kwargs_extras(
+        self, *, reasoning_config: dict | None = None, model: str | None = None, **context: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Send the thinking level the user chose; without a choice the model's default stays."""
+        effort = _wire_effort((model or "").strip(), reasoning_config)
+        return {}, {"reasoning_effort": effort} if effort else {}
+
+    def build_extra_body(
+        self, *, session_id: str | None = None, model: str | None = None, **context: Any
+    ) -> dict[str, Any]:
+        """Name the configured fallback models, which OpenGateway tries when ``model`` fails."""
+        fallbacks = _fallback_models((model or "").strip())
+        return {"extra": {"fallbacks": fallbacks}} if fallbacks else {}
+
+    def get_usage_cost(self, model: str, usage: Any) -> Any | None:
+        """The amount OpenGateway debited for the call (``usage.cost``), when the reply names it."""
+        raw = getattr(usage, "raw_usage", None)
+        cost = raw.get("cost") if isinstance(raw, dict) else None
+        if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
+            return None
+        from agent.usage_pricing import CostResult
+
+        return CostResult(
+            amount_usd=Decimal(str(cost)),
+            status="actual",
+            source="provider_cost_api",
+            label=f"${cost:.4f}",
+        )
+
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None) -> Any | None:
+        """Balance, model credits and key limits for ``/usage`` from ``/v1/credits`` (free)."""
+        token = api_key.strip() if isinstance(api_key, str) else ""
+        if not token:
+            resolved = self.resolve_api_key_secret()
+            token = resolved[0] if resolved else ""
+        if not token:
+            return None
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+        windows: list[dict[str, Any]] = []
+        lines: list[str] = []
+        problem = None
+        try:
+            data = self._get_json(f"{self._effective_base_url(base_url)}/credits", token, timeout=10.0)
+            windows, lines = _usage_parts(data if isinstance(data, dict) else {})
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 403):
+                raise
+            problem = f"OpenGateway refused the API key (HTTP {exc.code})"
+        return AccountUsageSnapshot(
+            provider=self.name,
+            source="credits",
+            fetched_at=datetime.now(timezone.utc),
+            title="OpenGateway account",
+            windows=tuple(AccountUsageWindow(**window) for window in windows),
+            details=tuple(lines),
+            unavailable_reason=problem,
+        )
 
     def resolve_api_key_secret(self) -> tuple[str, str] | None:
         direct = _get_env_prefer_dotenv("OPENGATEWAY_API_KEY")
@@ -216,18 +437,28 @@ class OpenGatewayProfile(ProviderProfile):
         ).strip()
         if cfg_base:
             return _normalize_base_url(cfg_base)
-        cfg = _load_hermes_config()
-        plugin_settings = (
-            ((cfg.get("plugins") or {}).get("entries") or {}).get("opengateway") or {}
-        ).get("settings")
-        if isinstance(plugin_settings, dict):
-            s_base = str(plugin_settings.get("base_url") or "").strip()
-            if s_base:
-                return _normalize_base_url(s_base)
+        s_base = str(_plugin_settings().get("base_url") or "").strip()
+        if s_base:
+            return _normalize_base_url(s_base)
         env_base = _get_env_prefer_dotenv("OPENGATEWAY_BASE_URL")
         if env_base:
             return _normalize_base_url(env_base)
         return _normalize_base_url(self.base_url or DEFAULT_BASE_URL)
+
+    def _get_json(self, url: str, token: str, *, timeout: float) -> Any:
+        req = urllib.request.Request(url)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", _user_agent())
+        for k, v in self.default_headers.items():
+            req.add_header(k, v)
+        try:
+            from hermes_cli.urllib_security import open_credentialed_url
+        except ImportError:
+            open_credentialed_url = urllib.request.urlopen
+        with open_credentialed_url(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     def fetch_models(
         self,
@@ -243,33 +474,13 @@ class OpenGatewayProfile(ProviderProfile):
             resolved = self.resolve_api_key_secret()
             if resolved:
                 token = resolved[0]
-
-        effective_base = self._effective_base_url(base_url)
-        url = f"{effective_base.rstrip('/')}/models"
-
-        req = urllib.request.Request(url)
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        req.add_header("Accept", "application/json")
-        req.add_header("User-Agent", _user_agent())
-        for k, v in self.default_headers.items():
-            req.add_header(k, v)
-
         try:
-            from hermes_cli.urllib_security import open_credentialed_url
-
-            ctx = open_credentialed_url(req, timeout=timeout)
-        except ImportError:
-            ctx = urllib.request.urlopen(req, timeout=timeout)
-
-        try:
-            with ctx as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = self._get_json(f"{self._effective_base_url(base_url)}/models", token, timeout=timeout)
             items = data if isinstance(data, list) else data.get("data", [])
             if not isinstance(items, list):
                 return None
-            _learn_wires(items)
-            return [str(item["id"]) for item in items if _is_llm(item)]
+            _learn_catalog(items)
+            return _llm_ids(items)
         except Exception as exc:
             logger.debug("fetch_models(opengateway): %s", exc)
             return None

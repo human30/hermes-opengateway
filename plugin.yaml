@@ -1,6 +1,6 @@
 name: opengateway
-version: 0.3.1
-description: "Unified OpenGateway plugin for Hermes Agent: LLM, TTS, STT, image generation/editing, video generation, Decisions API, embeddings, credits, and model catalog"
+version: 0.4.0
+description: "Unified OpenGateway plugin for Hermes Agent: LLM, TTS, STT, image generation/editing, video generation, web search, Decisions API, embeddings, credits, and model catalog"
 author: human30
 provides_model_providers:
   - llm_provider
@@ -21,3 +21,8 @@ config_schema:
     default: "https://apis.opengateway.ai/v1"
     label: API Base URL
     description: "OpenGateway API base URL (default: https://apis.opengateway.ai/v1)"
+  fallback_models:
+    type: list
+    default: []
+    label: Fallback chat models
+    description: "Up to two model IDs that OpenGateway tries, in order, when the chosen chat model fails. A call they answer is billed at their price."
