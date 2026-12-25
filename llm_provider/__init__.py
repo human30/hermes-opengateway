@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import urllib.request
 from typing import Any
 from urllib.parse import urlparse
@@ -20,32 +21,57 @@ from providers.base import LazyHeaders, ProviderProfile
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://apis.opengateway.ai/v1"
+CATALOG_LOOKUP_TTL_S = 300.0
+CATALOG_LOOKUP_TIMEOUT_S = 5.0
+
+# Models that OpenGateway serves on /v1/responses only (catalog of 2026-12-25). Hermes
+# asks for a model's wire without network access, so a saved model must be known from
+# its ID; the live catalog adds to and corrects this set whenever it is fetched.
+_responses_only: set[str] = {
+    "openai/gpt-5.6",
+    "openai/gpt-5.6-sol",
+    "openai/gpt-5.6-terra",
+    "openai/gpt-6-astra",
+    "openai/gpt-6-sol",
+    "openai/gpt-6.1-sol",
+    "openai/gpt-6.1-terra",
+    "openai/gpt-6.2-astra",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6.3-astra",
+}
+_catalog_seen: set[str] = set()
 
 
 def _get_env_prefer_dotenv(name: str) -> str:
+    """Read a secret from Hermes' active profile, or ``""`` when that profile has none.
+
+    ``os.environ`` holds the launch profile's keys in a multi-profile gateway, so it is
+    read directly only when Hermes' secret scope does not exist. When Hermes returns
+    nothing or refuses, the answer is "no key", never another profile's key.
+    """
     if not name:
         return ""
     try:
         from agent.secret_scope import get_secret
-
-        val = get_secret(name)
-        if val:
-            return str(val).strip()
-    except ImportError:
-        pass
-    except Exception:
-        pass
+    except ImportError as exc:
+        if getattr(exc, "name", None) in ("agent", "agent.secret_scope") and isinstance(
+            exc, ModuleNotFoundError
+        ):
+            return str(os.environ.get(name) or "").strip()
+        logger.warning("OpenGateway: Hermes' secret scope failed to import: %s", exc)
+        return ""
     try:
-        from hermes_cli.config import get_env_value_prefer_dotenv
-
-        val = get_env_value_prefer_dotenv(name)
-        if val:
-            return str(val).strip()
-    except ImportError:
-        pass
-    except Exception:
-        pass
-    return str(os.environ.get(name) or "").strip()
+        val = get_secret(name)
+        if not val:
+            try:
+                from hermes_cli.config import get_env_value_prefer_dotenv
+            except ImportError:
+                return ""
+            val = get_env_value_prefer_dotenv(name)
+    except Exception as exc:
+        logger.debug("OpenGateway: Hermes refused to read %s: %s", name, type(exc).__name__)
+        return ""
+    return str(val or "").strip()
 
 
 def _load_hermes_config() -> dict[str, Any]:
@@ -90,14 +116,38 @@ def _normalize_base_url(raw: str) -> str:
     return url
 
 
-def _is_chat_model(item: Any) -> bool:
+def _is_responses_only(item: dict[str, Any]) -> bool:
+    endpoints = item.get("endpoints")
+    return (
+        isinstance(endpoints, list)
+        and "responses" in endpoints
+        and "chat_completions" not in endpoints
+    )
+
+
+def _learn_wires(items: list[Any]) -> None:
+    """Remember which catalog models need the Responses API."""
+    for item in items:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        model_id = str(item["id"])
+        _catalog_seen.add(model_id)
+        if _is_responses_only(item):
+            _responses_only.add(model_id)
+        else:
+            _responses_only.discard(model_id)
+
+
+def _is_llm(item: Any) -> bool:
+    """True for a catalog model Hermes can chat with, over Chat Completions or Responses."""
     if not isinstance(item, dict) or not item.get("id"):
         return False
     if str(item.get("status") or "").lower() == "retired":
         return False
     endpoints = item.get("endpoints")
-    if isinstance(endpoints, list) and endpoints and "chat_completions" not in endpoints:
-        return False
+    if isinstance(endpoints, list) and endpoints:
+        if "chat_completions" not in endpoints and not _is_responses_only(item):
+            return False
     modalities = item.get("modalities")
     if isinstance(modalities, dict):
         outputs = modalities.get("output")
@@ -117,6 +167,26 @@ def _user_agent() -> str:
 
 class OpenGatewayProfile(ProviderProfile):
     """OpenAI-compatible multi-model OpenGateway LLM profile."""
+
+    _next_catalog_lookup = 0.0
+
+    def api_mode_for_model(self, model: str, *, api_key: str | None = None) -> str | None:
+        """Send Responses-only models over ``/v1/responses``; None keeps Hermes' own choice.
+
+        Hermes passes ``api_key`` only when it resolves a model, where a lookup is allowed.
+        That covers models released after the list above was written.
+        """
+        model_id = (model or "").strip()
+        if model_id in _responses_only:
+            return "codex_responses"
+        if api_key and model_id and model_id not in _catalog_seen:
+            now = time.monotonic()
+            if now >= self._next_catalog_lookup:
+                self._next_catalog_lookup = now + CATALOG_LOOKUP_TTL_S
+                self.fetch_models(api_key=api_key, timeout=CATALOG_LOOKUP_TIMEOUT_S)
+                if model_id in _responses_only:
+                    return "codex_responses"
+        return None
 
     def resolve_api_key_secret(self) -> tuple[str, str] | None:
         direct = _get_env_prefer_dotenv("OPENGATEWAY_API_KEY")
@@ -198,7 +268,8 @@ class OpenGatewayProfile(ProviderProfile):
             items = data if isinstance(data, list) else data.get("data", [])
             if not isinstance(items, list):
                 return None
-            return [str(item["id"]) for item in items if _is_chat_model(item)]
+            _learn_wires(items)
+            return [str(item["id"]) for item in items if _is_llm(item)]
         except Exception as exc:
             logger.debug("fetch_models(opengateway): %s", exc)
             return None

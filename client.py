@@ -3,13 +3,15 @@
 No network I/O runs at import time. All credentials are read through public
 Hermes APIs (``agent.secret_scope.get_secret`` and ``hermes_cli.config``) so
 multi-profile gateways keep profile credentials isolated and zero private core
-imports are needed.
+imports are needed. A profile without a key has no key: ``os.environ`` is read
+directly only when Hermes itself is not importable.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import mimetypes
 import os
 import threading
@@ -19,42 +21,60 @@ from urllib.parse import urlparse
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_BASE_URL = "https://apis.opengateway.ai/v1"
 CATALOG_TTL_S = 300.0
 DEFAULT_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
 CATALOG_TIMEOUT = httpx.Timeout(15.0, connect=10.0)
+# Hermes asks providers for their models while it builds a tool schema, so that
+# path must not wait long, nor wait again on every build while the API is down.
+PICKER_CATALOG_TIMEOUT = httpx.Timeout(4.0, connect=3.0)
+CATALOG_FAILURE_TTL_S = 60.0
+TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 MAX_SINGLE_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_MEDIA_BYTES = 32 * 1024 * 1024
 
 _catalog_lock = threading.Lock()
 _catalog_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] = {}
+_catalog_failures: dict[tuple[str, str, str], float] = {}
 
 
 def get_secret_value(name: str) -> str:
-    """Read a secret from Hermes' active profile scope, preferring ``.env`` over parent env."""
+    """Read a secret from Hermes' active profile, or ``""`` when that profile has none.
+
+    Hermes decides whether ``os.environ`` may answer. In a gateway that serves
+    several profiles it holds the launch profile's keys, so when Hermes returns
+    nothing or refuses (``UnscopedSecretError``) this must not read it anyway.
+    """
     if not name:
         return ""
     try:
         from agent.secret_scope import get_secret
-
+    except ImportError as exc:
+        if getattr(exc, "name", None) in ("agent", "agent.secret_scope") and isinstance(
+            exc, ModuleNotFoundError
+        ):
+            return str(os.environ.get(name) or "").strip()
+        logger.warning("OpenGateway: Hermes' secret scope failed to import: %s", exc)
+        return ""
+    try:
         val = get_secret(name)
-        if val:
-            return str(val).strip()
-    except ImportError:
-        pass
-    except Exception:
-        pass
+        if not val:
+            val = _get_profile_dotenv_value(name)
+    except Exception as exc:
+        logger.debug("OpenGateway: Hermes refused to read %s: %s", name, type(exc).__name__)
+        return ""
+    return str(val or "").strip()
+
+
+def _get_profile_dotenv_value(name: str) -> str | None:
+    """Read ``name`` from the active profile's ``.env`` (scope-aware in Hermes)."""
     try:
         from hermes_cli.config import get_env_value_prefer_dotenv
-
-        val = get_env_value_prefer_dotenv(name)
-        if val:
-            return str(val).strip()
     except ImportError:
-        pass
-    except Exception:
-        pass
-    return str(os.environ.get(name) or "").strip()
+        return None
+    return get_env_value_prefer_dotenv(name)
 
 
 def _load_config() -> dict[str, Any]:
@@ -241,10 +261,21 @@ def extract_error_message(response: httpx.Response) -> tuple[str, str]:
     return code, message
 
 
+def retry_delay_s(response: httpx.Response | None, default: float, *, cap: float = 30.0) -> float:
+    """Seconds to wait before the next try, honoring a numeric ``Retry-After`` up to ``cap``."""
+    if response is not None:
+        try:
+            return min(cap, max(default, float(response.headers.get("Retry-After") or "")))
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
 def clear_catalog_cache() -> None:
     """Clear the in-memory ``/v1/models`` cache (useful for tests and after key changes)."""
     with _catalog_lock:
         _catalog_cache.clear()
+        _catalog_failures.clear()
 
 
 def _key_fingerprint(key: str) -> str:
@@ -309,7 +340,29 @@ def fetch_models(
 
     with _catalog_lock:
         _catalog_cache[cache_key] = (now, list(models))
+        _catalog_failures.pop(cache_key, None)
     return models
+
+
+def _fetch_models_for_picker() -> list[dict[str, Any]] | None:
+    """Return the key's catalog for a model picker without stalling, or ``None``.
+
+    After a failure the API is left alone for :data:`CATALOG_FAILURE_TTL_S`; until
+    it answers again the last catalog seen is reused, however old.
+    """
+    base_url, key = resolve_endpoint()
+    cache_key, _ = _catalog_cache_key(base_url, key, "key")
+    with _catalog_lock:
+        failed_at = _catalog_failures.get(cache_key)
+        stale = _catalog_cache.get(cache_key)
+    if failed_at is None or (time.monotonic() - failed_at) >= CATALOG_FAILURE_TTL_S:
+        try:
+            return fetch_models(scope="key", timeout=PICKER_CATALOG_TIMEOUT)
+        except Exception as exc:
+            logger.debug("OpenGateway catalog unavailable: %s", exc)
+            with _catalog_lock:
+                _catalog_failures[cache_key] = time.monotonic()
+    return list(stale[1]) if stale else None
 
 
 def _format_price_hint(pricing: Any) -> str:
@@ -342,9 +395,8 @@ def models_for_endpoint(
     fallback: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Return active key-accessible models supporting ``endpoint``, falling back cleanly."""
-    try:
-        catalog = fetch_models(scope="key")
-    except Exception:
+    catalog = _fetch_models_for_picker()
+    if catalog is None:
         return [dict(item) for item in fallback]
 
     matched: list[dict[str, Any]] = []
@@ -449,6 +501,78 @@ def _guard_local_read(path: str) -> None:
         return
 
 
+def _is_credential_name(name: str) -> bool:
+    try:
+        from agent.file_safety import is_credential_name
+    except ImportError:
+        return False
+    return bool(is_credential_name(name))
+
+
+def sniff_image_mime(raw: bytes) -> str:
+    """Return the image MIME type that ``raw`` starts with, or ``""`` when it is not an image."""
+    for magic, mime in (
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"II*\x00", "image/tiff"),
+        (b"MM\x00*", "image/tiff"),
+    ):
+        if raw.startswith(magic):
+            return mime
+    if raw[:2] == b"BM" and raw[6:10] == b"\x00" * 4:
+        return "image/bmp"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[4:8] == b"ftyp":
+        brand = raw[8:12]
+        if brand in (b"avif", b"avis"):
+            return "image/avif"
+        if brand in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return "image/heic"
+    return ""
+
+
+def _looks_like_text(raw: bytes) -> bool:
+    """True for plain-text files (private keys, ``.env``, source), which no audio format is."""
+    head = raw[:4096]
+    if not head or b"\x00" in head:
+        return False
+    try:
+        head.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # A multi-byte character cut by the 4096-byte window is still text.
+        return len(raw) > len(head) and exc.start >= len(head) - 3
+    return True
+
+
+def load_audio_bytes(ref: str, *, max_bytes: int) -> tuple[bytes, str, str]:
+    """Like :func:`load_media_bytes`, but refuse credential files and plain text.
+
+    Audio comes in more containers than are worth listing, so this rejects what is
+    clearly not audio instead of accepting only known signatures.
+    """
+    raw, fname, mime = load_media_bytes(ref, max_bytes=max_bytes)
+    if _is_credential_name(fname) or _looks_like_text(raw):
+        raise ValueError(f"Not an audio file, so it was not uploaded: {fname}")
+    return raw, fname, mime
+
+
+def load_image_bytes(
+    ref: str,
+    *,
+    max_bytes: int = MAX_SINGLE_MEDIA_BYTES,
+) -> tuple[bytes, str, str]:
+    """Like :func:`load_media_bytes`, but refuse anything whose bytes are not an image."""
+    raw, fname, _ = load_media_bytes(ref, max_bytes=max_bytes)
+    mime = sniff_image_mime(raw)
+    if not mime:
+        label = "data URL" if ref.strip().lower().startswith("data:") else redact_url(ref.strip())
+        raise ValueError(f"Not a supported image file, so it was not uploaded: {label}")
+    return raw, fname, mime
+
+
 def load_media_bytes(
     ref: str,
     *,
@@ -478,6 +602,7 @@ def load_media_bytes(
     if lower.startswith(("http://", "https://")):
         return _read_url_bytes(value, max_bytes=max_bytes)
 
+    value = os.path.expanduser(value)
     _guard_local_read(value)
     if not os.path.isfile(value):
         raise FileNotFoundError(f"Media file not found: {value}")
@@ -493,13 +618,13 @@ def load_media_bytes(
     return raw, fname, mime
 
 
-def load_media_data_url(
+def load_image_data_url(
     ref: str,
     *,
     max_bytes: int = MAX_SINGLE_MEDIA_BYTES,
 ) -> tuple[str, int]:
-    """Return ``(data_url, raw_byte_len)`` for a media reference."""
-    raw, _, mime = load_media_bytes(ref, max_bytes=max_bytes)
+    """Return ``(data_url, raw_byte_len)`` for an image reference."""
+    raw, _, mime = load_image_bytes(ref, max_bytes=max_bytes)
     encoded = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{encoded}", len(raw)
 
