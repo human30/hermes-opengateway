@@ -31,7 +31,10 @@ CATALOG_TIMEOUT = httpx.Timeout(15.0, connect=10.0)
 # path must not wait long, nor wait again on every build while the API is down.
 PICKER_CATALOG_TIMEOUT = httpx.Timeout(4.0, connect=3.0)
 CATALOG_FAILURE_TTL_S = 60.0
-TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529})
+OVERLOADED_STATUS = 529
+OVERLOAD_ATTEMPTS = 3
+OVERLOAD_WAIT_CAP_S = 10.0
 MAX_SINGLE_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_MEDIA_BYTES = 32 * 1024 * 1024
 
@@ -269,6 +272,40 @@ def retry_delay_s(response: httpx.Response | None, default: float, *, cap: float
         except (TypeError, ValueError):
             pass
     return default
+
+
+def _is_overloaded(response: httpx.Response) -> bool:
+    """True when OpenGateway turned a request away before starting it because it is too busy."""
+    if response.status_code == OVERLOADED_STATUS:
+        return True
+    return (
+        response.status_code == 429
+        and extract_error_message(response)[0] == "concurrency_limit_exceeded"
+    )
+
+
+def post_when_free(url: str, **request: Any) -> httpx.Response:
+    """``httpx.post`` that waits and tries again while OpenGateway is too busy to start.
+
+    Only the two answers that mean "not started" are retried: a full concurrency limit
+    and an overloaded model. A spent budget is also a 429 and is returned at once.
+    """
+    for attempt in range(1, OVERLOAD_ATTEMPTS + 1):
+        response = httpx.post(url, **request)
+        if attempt == OVERLOAD_ATTEMPTS or not _is_overloaded(response):
+            break
+        time.sleep(retry_delay_s(response, float(attempt), cap=OVERLOAD_WAIT_CAP_S))
+    return response
+
+
+def model_list(value: Any, *, exclude: str = "", limit: int = 2) -> list[str]:
+    """Model IDs from a config value that is a list or a comma-separated string."""
+    names = value.split(",") if isinstance(value, str) else value if isinstance(value, list) else []
+    picked: list[str] = []
+    for name in (str(n).strip() for n in names):
+        if name and name != exclude and name not in picked:
+            picked.append(name)
+    return picked[:limit]
 
 
 def clear_catalog_cache() -> None:

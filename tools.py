@@ -20,6 +20,7 @@ if __package__:
         extract_error_message,
         fetch_models,
         load_image_data_url,
+        post_when_free,
         resolve_endpoint,
         retry_delay_s,
     )
@@ -33,6 +34,7 @@ else:
         extract_error_message,
         fetch_models,
         load_image_data_url,
+        post_when_free,
         resolve_endpoint,
         retry_delay_s,
     )
@@ -425,7 +427,7 @@ def handle_decide(args: dict[str, Any], **kwargs: Any) -> str:
         if extra:
             body["extra"] = extra
 
-        response = httpx.post(
+        response = post_when_free(
             f"{base_url}/decisions",
             headers=auth_headers(key),
             json=body,
@@ -496,7 +498,7 @@ def _call_embeddings_batch(
     }
     if dimensions is not None:
         body["dimensions"] = int(dimensions)
-    response = httpx.post(
+    response = post_when_free(
         f"{base_url}/embeddings",
         headers=auth_headers(key),
         json=body,

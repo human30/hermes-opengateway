@@ -26,7 +26,7 @@ def _load_plugin_modules(
 ):
     """Load client, providers, tools, cli, and __init__ freshly with optional Hermes stubs."""
     for mod_name in list(sys.modules):
-        if mod_name in ("og_pkg", "client", "providers", "tools", "cli") or mod_name.startswith(
+        if mod_name in ("og_pkg", "client", "providers", "tools", "web_search", "cli") or mod_name.startswith(
             "og_pkg."
         ):
             sys.modules.pop(mod_name, None)
@@ -109,6 +109,13 @@ def _load_plugin_modules(
         vid_mod.success_response = lambda **kw: {"success": True, **kw}
         vid_mod.error_response = lambda **kw: {"success": False, **kw}
 
+        web_mod = types.ModuleType("agent.web_search_provider")
+
+        class WebSearchProvider:
+            pass
+
+        web_mod.WebSearchProvider = WebSearchProvider
+
         for name, mod in (
             ("agent", agent_mod),
             ("agent.secret_scope", secret_mod),
@@ -117,6 +124,7 @@ def _load_plugin_modules(
             ("agent.transcription_provider", stt_mod),
             ("agent.image_gen_provider", img_mod),
             ("agent.video_gen_provider", vid_mod),
+            ("agent.web_search_provider", web_mod),
         ):
             monkeypatch.setitem(sys.modules, name, mod)
 
@@ -126,7 +134,7 @@ def _load_plugin_modules(
     sys.modules["og_pkg"] = pkg
 
     loaded = {}
-    for sub in ("client", "providers", "tools", "cli", "__init__"):
+    for sub in ("client", "providers", "tools", "web_search", "cli", "__init__"):
         fq = "og_pkg" if sub == "__init__" else f"og_pkg.{sub}"
         spec = importlib.util.spec_from_file_location(fq, PLUGIN_DIR / f"{sub}.py")
         assert spec and spec.loader
@@ -220,6 +228,7 @@ class _FakeContext:
         self.stt = []
         self.image_gen = []
         self.video_gen = []
+        self.web_search = []
         self.tools = {}
         self.cli_commands = {}
         self.commands = {}
@@ -235,6 +244,9 @@ class _FakeContext:
 
     def register_video_gen_provider(self, p):
         self.video_gen.append(p)
+
+    def register_web_search_provider(self, p):
+        self.web_search.append(p)
 
     def register_tool(self, *, name, toolset, schema, handler, check_fn, requires_env, is_async):
         self.tools[name] = {
@@ -275,7 +287,8 @@ def test_register_probe_safe_no_io(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert len(ctx.stt) == 1 and ctx.stt[0].name == "opengateway"
     assert len(ctx.image_gen) == 1 and ctx.image_gen[0].name == "opengateway"
     assert len(ctx.video_gen) == 1 and ctx.video_gen[0].name == "opengateway"
-    for p in (ctx.tts[0], ctx.stt[0], ctx.image_gen[0], ctx.video_gen[0]):
+    assert len(ctx.web_search) == 1 and ctx.web_search[0].name == "opengateway"
+    for p in (ctx.tts[0], ctx.stt[0], ctx.image_gen[0], ctx.video_gen[0], ctx.web_search[0]):
         schema = p.get_setup_schema()
         assert schema["env_vars"][0]["key"] == "OPENGATEWAY_API_KEY"
     assert set(ctx.tools.keys()) == {

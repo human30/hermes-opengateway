@@ -4,11 +4,12 @@ Unified [OpenGateway](https://opengateway.ai) plugin for [Hermes Agent](https://
 
 Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway capabilities — **including automatic LLM endpoint registration** — under a single plugin and provider name (`opengateway`):
 
-- **LLM Provider** (`llm_provider/`, via `provides_model_providers`) — automatically registers `opengateway` in Hermes' model picker and `hermes status`, listing every model from `GET /v1/models` that has not been retired and that Hermes can chat with (TTS/STT/image/video/decision/embedding-only models are left out). Models that OpenGateway serves only on `/v1/responses`, such as `openai/gpt-6.3-astra`, use the Responses API automatically. Needs Hermes 1.1.0 or later; on older versions everything else still works.
+- **LLM Provider** (`llm_provider/`, via `provides_model_providers`) — automatically registers `opengateway` in Hermes' model picker and `hermes status`, listing every model from `GET /v1/models` that has not been retired and that Hermes can chat with (TTS/STT/image/video/decision/embedding-only models are left out). Models that OpenGateway serves only on `/v1/responses`, such as `openai/gpt-6.3-astra`, use the Responses API automatically. Needs Hermes 1.1.0 or later; on older versions everything else still works. See [Chat features](#chat-features) for thinking levels, fallback models, costs and limits.
 - **TTS** (`tts.provider: opengateway`) — `POST /v1/audio/speech` (`sionic-ai/qwen3-tts-1.7b`), sends `language` explicitly (unlike Hermes' built-in `openai` TTS which sends `lang_code`).
 - **STT** (`stt.provider: opengateway`) — `POST /v1/audio/transcriptions` (`sionic-ai/qwen3-asr-1.7b`).
 - **Image Generation & Editing** (`image_gen.provider: opengateway`) — `POST /v1/images/generations` and `POST /v1/images/edits` (supports active Flux, SenseNova, GPT Image, Gemini Image, and MiniMax Image models).
 - **Video Generation** (`video_gen.provider: opengateway`) — `POST /v1/videos` → poll → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`). Renders at 480p, 768p or 2K. A brief API error does not lose a paid video: status checks and the download are retried, and if a job still cannot be fetched the error names it, so `hermes opengateway video <job-id>` can get it later. Redirect downloads strip `Authorization` and enforce SSRF checks.
+- **Web Search** (`web.search_backend: opengateway`) — Hermes' `web_search` tool through `POST /v1/responses`, where a model runs the search. Each search is billed, so it is used only when the config names it.
 - **Decisions API tool** (`opengateway_decide`) — `POST /v1/decisions` (`sionic-ai/decider-4b` text, `sionic-ai/jev-omni` text/image/video frames).
 - **Embeddings tool** (`opengateway_embed`) — `POST /v1/embeddings` (`sionic-ai/comsat-embed-ko-8b-preview`), supporting direct embeddings, `output_path` saving (write-safety guarded), and `query` + `documents` cosine-similarity ranking.
 - **Account & Catalog tools** — `opengateway_credits` (`GET /v1/credits`), `opengateway_models` (`GET /v1/models`), and `opengateway_generation_cost` (`GET /v1/generation`).
@@ -47,6 +48,8 @@ hermes opengateway models --public
 hermes opengateway video <job-id>   # download the video of a job that was already submitted
 ```
 
+`status` also shows the key's daily, weekly and monthly spending limits and the credits that only pay for some models.
+
 In chat sessions, `/opengateway` displays a read-only balance and capability summary (it refuses API keys pasted into chat so secrets never enter transcripts).
 
 ### Credential Resolution Order
@@ -70,6 +73,28 @@ A profile uses only its own key. When one gateway serves several profiles, a pro
 ## Local Files
 
 Images are checked by content before upload, so a key or `.env` file is refused whatever it is named. Speech-to-text refuses text files and credential files. Paths may start with `~`.
+
+## Chat Features
+
+- **Thinking level**: the level you choose in Hermes (`/reasoning high`, or off) is sent as `reasoning_effort`. Without a choice the model keeps its own default. When the catalog lists the levels a model takes, the nearest weaker one is used. If a model refuses a level, Hermes leaves it out and tries again.
+- **Fallback models**: name up to two models that OpenGateway tries, in order, when the chosen model fails before it starts to answer. An answer from a fallback model is billed at that model's price. This works for models on Chat Completions; Hermes has no way to add it to models that are served only on the Responses API.
+
+  ```yaml
+  plugins:
+    entries:
+      opengateway:
+        settings:
+          fallback_models:
+            - z-ai/glm-5.3-flash-ultrafast
+            - openai/gpt-5.4-mini
+  ```
+
+- **Auto-route**: `deepseek/deepseek-v4.1-flash-autoroute` is in the model picker when your key can use both of its tiers. OpenGateway then picks Eco or UltraFast for each request.
+- **Context window**: taken from OpenGateway's catalog, so Hermes compacts a long chat at the right point (`moonshotai/kimi-k3-ultrafast` has 262,144 tokens here, not 1,048,576).
+- **Cost**: Hermes shows the amount OpenGateway reports for each call (`usage.cost`), including scheduled prices and long-context surcharges.
+- **`/usage`**: shows the balance, model credits and the key's spending limits.
+
+When OpenGateway answers that it is too busy to start a request (`429 concurrency_limit_exceeded` or `529`), image, speech-to-text, decision, embedding and web search requests wait for `Retry-After` and try again, up to three times in total. A spent budget is reported at once.
 
 ## Provider Configuration
 
@@ -98,11 +123,23 @@ image_gen:
   # wins over image_gen.opengateway.model. Remove it to use the setting below.
   opengateway:
     model: sionic-ai/flux-3-image-klein
+    # Optional. Each one applies only to models that support it.
+    # quality: high              # auto, low, medium, high
+    # output_format: webp        # png, jpeg, webp
+    # output_compression: 80     # 0-100, for jpeg and webp
+    # background: transparent    # auto, transparent, opaque
+    # moderation: low            # auto, low (not for edits)
+    # fallbacks: [openai/gpt-image-2]   # up to two, not for edits
 
 video_gen:
   provider: opengateway
   opengateway:
     model: minimax/MiniMax-H3
+
+web:
+  search_backend: opengateway    # optional and billed per search; leaves web_extract as it is
+  opengateway:
+    model: openai/gpt-5.4-mini   # any model on /v1/responses that can search the web
 ```
 
 ## Tools (`toolset: opengateway`)

@@ -1,0 +1,422 @@
+"""Tests for 0.4.0: fallback models, thinking levels, cost, limits, web search and retries."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import types
+import urllib.error
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from test_opengateway import _FakeResponse, _load_llm_provider, _load_plugin_modules
+
+ECO = "deepseek/deepseek-v4.1-flash-eco"
+ULTRAFAST = "deepseek/deepseek-v4.1-flash-ultrafast"
+AUTOROUTE = "deepseek/deepseek-v4.1-flash-autoroute"
+
+CREDITS = {
+    "object": "credits",
+    "currency": "USD",
+    "balance": 12.34,
+    "credit_limit": 0.0,
+    "available_balance": 12.34,
+    "model_credits": [
+        {"models": ["deepseek/*"], "remaining": 5.0, "expires_at": "2026-12-31T00:00:00Z"}
+    ],
+    "key": {
+        "status": "active",
+        "suspension_reason": None,
+        "spending_limit": {
+            "enforcement": "hard",
+            "daily": None,
+            "weekly": None,
+            "monthly": {
+                "limit": 50.0,
+                "spent": 10.0,
+                "remaining": 40.0,
+                "resets_at": "2027-01-01T00:00:00Z",
+            },
+            "as_of": "2026-12-25T04:10:00Z",
+        },
+    },
+}
+
+
+def _model(model_id: str, *endpoints: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "status": "active",
+        "endpoints": list(endpoints) or ["chat_completions"],
+        **fields,
+    }
+
+
+@pytest.fixture
+def llm(monkeypatch: pytest.MonkeyPatch):
+    """The LLM provider with a key, a config the test can fill, and a fake server."""
+    mod, _ = _load_llm_provider(monkeypatch)
+    state = SimpleNamespace(mod=mod, profile=mod.opengateway, settings={}, replies={}, requests=[])
+
+    class _Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _open(req, timeout=None):
+        state.requests.append(req.full_url)
+        reply = state.replies[req.full_url.rsplit("/", 1)[-1]]
+        if isinstance(reply, Exception):
+            raise reply
+        return _Reply(json.dumps(reply).encode())
+
+    hermes_cli = types.ModuleType("hermes_cli")
+    urlsec = types.ModuleType("hermes_cli.urllib_security")
+    urlsec.open_credentialed_url = _open
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.urllib_security", urlsec)
+    monkeypatch.setattr(
+        mod,
+        "_load_hermes_config",
+        lambda: {"plugins": {"entries": {"opengateway": {"settings": state.settings}}}},
+    )
+    monkeypatch.setattr(mod, "_get_env_prefer_dotenv", lambda name: "k" if name.endswith("API_KEY") else "")
+    return state
+
+
+# --- Chat: catalog facts -----------------------------------------------------------------
+
+
+def test_context_window_comes_from_the_catalog(llm):
+    llm.replies["models"] = {
+        "data": [
+            _model("moonshotai/kimi-k3-ultrafast", context_window=262144),
+            _model("x-ai/grok-4-1-fast", context_window=None),
+        ]
+    }
+    window = llm.profile.live_context_length
+    assert window("moonshotai/kimi-k3-ultrafast", api_key="k") == 262144
+    assert window("x-ai/grok-4-1-fast", api_key="k") is None
+    assert window("a/unknown", api_key="k") is None
+    assert len(llm.requests) == 1
+
+
+def test_autoroute_is_offered_only_when_the_key_can_use_both_tiers(llm):
+    llm.replies["models"] = {"data": [_model(ULTRAFAST, context_window=900), _model("a/b")]}
+    assert llm.profile.fetch_models(api_key="k") == [ULTRAFAST, "a/b"]
+
+    llm.replies["models"]["data"].append(_model(ECO, context_window=800))
+    assert llm.profile.fetch_models(api_key="k") == [ULTRAFAST, AUTOROUTE, "a/b", ECO]
+    assert llm.profile.live_context_length(AUTOROUTE, api_key="k") == 800
+
+
+# --- Chat: request fields ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "configured", [["a/x", "a/main", "a/x", "a/y", "a/z"], "a/x, a/main, a/y,, a/z"], ids=["list", "text"]
+)
+def test_fallback_models_are_sent_in_order_and_capped(llm, configured):
+    llm.settings["fallback_models"] = configured
+    assert llm.profile.build_extra_body(model="a/main", session_id="s") == {
+        "extra": {"fallbacks": ["a/x", "a/y"]}
+    }
+
+
+def test_no_fallback_field_without_configured_models(llm):
+    assert llm.profile.build_extra_body(model="a/main") == {}
+    llm.settings["fallback_models"] = ["a/main"]
+    assert llm.profile.build_extra_body(model="a/main") == {}
+
+
+def test_fallbacks_that_do_not_serve_the_same_endpoint_are_left_out(llm):
+    llm.settings["fallback_models"] = ["openai/gpt-6.3-astra", "a/image", "a/chat"]
+    # Known from the built-in list before the catalog is fetched, from the catalog after.
+    assert llm.profile.build_extra_body(model="a/main") == {"extra": {"fallbacks": ["a/image", "a/chat"]}}
+    llm.replies["models"] = {
+        "data": [_model("a/image", "images_generations"), _model("a/chat"), _model("a/only", "responses")]
+    }
+    llm.profile.fetch_models(api_key="k")
+    assert llm.profile.build_extra_body(model="a/main") == {"extra": {"fallbacks": ["a/chat"]}}
+    assert llm.profile.build_extra_body(model="a/only") == {"extra": {"fallbacks": ["openai/gpt-6.3-astra"]}}
+
+
+@pytest.mark.parametrize(
+    "model, reasoning, sent",
+    [
+        (ULTRAFAST, None, None),
+        (ULTRAFAST, {"enabled": True, "effort": "high"}, "high"),
+        (ULTRAFAST, {"enabled": False}, "none"),
+        (ULTRAFAST, {"enabled": True}, None),
+        (ULTRAFAST, {"enabled": True, "effort": "turbo"}, None),
+        ("openai/gpt-4o", {"enabled": True, "effort": "high"}, None),
+        ("moonshotai/kimi-k3-ultrafast", {"enabled": True, "effort": "xhigh"}, "high"),
+        ("moonshotai/kimi-k3-ultrafast", {"enabled": True, "effort": "minimal"}, "low"),
+        ("moonshotai/kimi-k3-ultrafast", {"enabled": False}, None),
+    ],
+)
+def test_the_chosen_thinking_level_reaches_the_request(llm, model, reasoning, sent):
+    llm.replies["models"] = {
+        "data": [
+            _model(ULTRAFAST, reasoning={"default_effort": "high", "supported_efforts": None}),
+            _model("moonshotai/kimi-k3-ultrafast", reasoning={"supported_efforts": ["max", "high", "low"]}),
+        ]
+    }
+    llm.profile.fetch_models(api_key="k")
+    body, top_level = llm.profile.build_api_kwargs_extras(reasoning_config=reasoning, model=model, base_url="x")
+    assert body == {}
+    assert top_level == ({"reasoning_effort": sent} if sent else {})
+    assert llm.profile.supported_reasoning_efforts("moonshotai/kimi-k3-ultrafast") == ("max", "high", "low")
+    assert llm.profile.supported_reasoning_efforts(ULTRAFAST) is None
+
+
+# --- Chat: cost and account limits -------------------------------------------------------
+
+
+def _stub_usage_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = types.ModuleType("agent")
+    pricing = types.ModuleType("agent.usage_pricing")
+    account = types.ModuleType("agent.account_usage")
+    pricing.CostResult = account.AccountUsageWindow = account.AccountUsageSnapshot = SimpleNamespace
+    for name, module in (
+        ("agent", agent),
+        ("agent.usage_pricing", pricing),
+        ("agent.account_usage", account),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_cost_is_the_amount_opengateway_debited(llm, monkeypatch: pytest.MonkeyPatch):
+    _stub_usage_types(monkeypatch)
+    price = llm.profile.get_usage_cost
+    cost = price(ULTRAFAST, SimpleNamespace(raw_usage={"prompt_tokens": 9, "cost": 0.000123}))
+    assert (cost.amount_usd, cost.status) == (Decimal("0.000123"), "actual")
+    for raw in (None, {}, {"cost": None}, {"cost": True}, {"cost": -1}, {"cost": float("nan")}, {"cost": "1"}):
+        assert price(ULTRAFAST, SimpleNamespace(raw_usage=raw)) is None
+
+
+def test_usage_shows_balance_credits_and_key_limits(llm, monkeypatch: pytest.MonkeyPatch):
+    _stub_usage_types(monkeypatch)
+    llm.replies["credits"] = CREDITS
+    usage = llm.profile.fetch_account_usage(base_url="https://og.example.com")
+    assert llm.requests == ["https://og.example.com/v1/credits"]
+    assert [(w.label, w.used_percent, w.reset_at) for w in usage.windows] == [
+        ("Monthly key limit", 20.0, datetime(2027, 1, 1, tzinfo=timezone.utc))
+    ]
+    assert usage.details == (
+        "Balance: $12.34 available",
+        "Credit for deepseek/*: $5.00 left, expires 2026-12-31",
+        "Monthly key limit: $10.00 of $50.00 spent",
+    )
+    assert usage.unavailable_reason is None
+
+
+def test_usage_reports_a_suspended_key_and_ignores_limits_that_are_not_enforced(
+    llm, monkeypatch: pytest.MonkeyPatch
+):
+    _stub_usage_types(monkeypatch)
+    data = json.loads(json.dumps(CREDITS))
+    data["available_balance"] = -0.5
+    data["model_credits"] = []
+    data["key"].update(status="suspended", suspension_reason="insufficient_balance")
+    data["key"]["spending_limit"]["enforcement"] = "none"
+    llm.replies["credits"] = data
+    usage = llm.profile.fetch_account_usage(api_key="k")
+    assert usage.windows == ()
+    assert usage.details == ("Balance: -$0.50 available", "API key: suspended (insufficient balance)")
+
+
+def test_usage_says_when_the_key_is_refused(llm, monkeypatch: pytest.MonkeyPatch):
+    _stub_usage_types(monkeypatch)
+
+    def _http_error(status):
+        return urllib.error.HTTPError("https://og/v1/credits", status, "no", {}, io.BytesIO(b"{}"))
+
+    llm.replies["credits"] = _http_error(401)
+    assert "HTTP 401" in llm.profile.fetch_account_usage(api_key="k").unavailable_reason
+    llm.replies["credits"] = _http_error(503)
+    with pytest.raises(urllib.error.HTTPError):
+        llm.profile.fetch_account_usage(api_key="k")
+
+
+def test_status_lists_limits_and_model_credits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    cli = _load_plugin_modules(monkeypatch, tmp_path)["cli"]
+    lines = cli._format_status_lines(base_url="https://og/v1", key_source="OPENGATEWAY_API_KEY", credits=CREDITS)
+    assert (
+        "  Limit:    monthly, 10.0 of 50.0 USD spent, resets 2027-01-01T00:00:00Z, requests stop at the limit"
+        in lines
+    )
+    assert "  Credit:   5.0 USD for deepseek/*, expires 2026-12-31T00:00:00Z" in lines
+
+
+# --- Web search --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def web(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The web search provider with a scripted server and an editable ``web`` config."""
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "k")
+    config: dict[str, Any] = {"web": {"search_backend": "opengateway"}}
+    monkeypatch.setattr(mods["client"], "_load_config", lambda: config)
+    state = SimpleNamespace(config=config, replies=[], bodies=[], naps=[])
+
+    def _post(url, **request):
+        assert url.endswith("/v1/responses")
+        state.bodies.append(json.loads(json.dumps(request["json"])))
+        return state.replies.pop(0)
+
+    monkeypatch.setattr(httpx, "post", _post)
+    monkeypatch.setattr(mods["client"].time, "sleep", state.naps.append)
+    state.provider = mods["web_search"].OpenGatewayWebSearchProvider()
+    return state
+
+
+def _reply(text: str, annotations: list[dict[str, Any]] | None = None) -> _FakeResponse:
+    part = {"type": "output_text", "text": text, "annotations": annotations or []}
+    return _FakeResponse(
+        json_data={"output": [{"type": "web_search_call"}, {"type": "message", "content": [part]}]}
+    )
+
+
+def test_web_search_returns_hermes_rows(web):
+    rows = [
+        {"title": "A", "url": "https://a.example", "description": "first"},
+        {"title": "again", "url": "https://a.example"},
+        {"title": "bad", "url": "javascript:alert(1)"},
+        "junk",
+        {"title": "B", "url": "https://b.example", "description": None},
+        {"title": "C", "url": "https://c.example"},
+    ]
+    web.config["web"]["opengateway"] = {"model": "openai/gpt-9", "fallbacks": ["a/x"]}
+    web.replies = [_reply("Here you go:\n" + json.dumps({"results": rows}))]
+    assert web.provider.search("cats", limit=2) == {
+        "success": True,
+        "data": {
+            "web": [
+                {"title": "A", "url": "https://a.example", "description": "first", "position": 1},
+                {"title": "B", "url": "https://b.example", "description": "", "position": 2},
+            ]
+        },
+    }
+    body = web.bodies[0]
+    assert body["model"] == "openai/gpt-9"
+    assert body["tool_choice"] == "required"
+    assert body["extra"] == {"fallbacks": ["a/x"]}
+    assert "Query: cats" in body["input"]
+
+
+def test_web_search_uses_citations_when_the_reply_is_prose(web):
+    cited = [{"type": "url_citation", "url": "https://a.example", "title": "A"}]
+    web.replies = [_reply("Cats are great.", cited), _reply("Cats are great.")]
+    assert [r["url"] for r in web.provider.search("cats")["data"]["web"]] == ["https://a.example"]
+    assert web.provider.search("cats")["success"] is False
+
+
+def test_web_search_no_results_is_not_an_error(web):
+    web.replies = [_reply('{"results": []}')]
+    assert web.provider.search("cats") == {"success": True, "data": {"web": []}}
+
+
+def test_web_search_tries_the_other_tool_name_only_when_the_first_is_refused(web):
+    refused = _FakeResponse(400, json_data={"error": {"message": "Unknown tool type web_search_preview"}})
+    web.replies = [refused, _reply('{"results": []}')]
+    assert web.provider.search("cats")["success"] is True
+    assert [b["tools"] for b in web.bodies] == [[{"type": "web_search_preview"}], [{"type": "web_search"}]]
+
+    web.bodies.clear()
+    web.replies = [_FakeResponse(400, json_data={"error": {"message": "input too long"}})]
+    assert "input too long" in web.provider.search("cats")["error"]
+    assert len(web.bodies) == 1
+
+
+def test_web_search_is_never_picked_unless_configured(web, monkeypatch: pytest.MonkeyPatch):
+    assert web.provider.is_available() is True
+    web.config["web"] = {}
+    assert web.provider.is_available() is False
+    web.config["web"] = {"backend": "exa"}
+    assert web.provider.is_available() is False
+    web.config["web"] = {"backend": "opengateway"}
+    assert web.provider.is_available() is True
+    monkeypatch.delenv("OPENGATEWAY_API_KEY")
+    assert web.provider.is_available() is False
+
+
+# --- Retries and image options -----------------------------------------------------------
+
+
+BUSY = {"error": {"code": "concurrency_limit_exceeded", "message": "too many"}}
+
+
+def test_a_busy_gateway_is_retried_but_a_spent_budget_is_not(web):
+    web.replies = [
+        _FakeResponse(429, json_data=BUSY, headers={"Retry-After": "2"}),
+        _FakeResponse(529, json_data={"error": {"code": "overloaded"}}, headers={"Retry-After": "600"}),
+        _reply('{"results": []}'),
+    ]
+    assert web.provider.search("cats")["success"] is True
+    assert web.naps == [2.0, 10.0]
+
+    web.naps.clear()
+    web.replies = [_FakeResponse(429, json_data={"error": {"code": "budget_exceeded", "message": "spent"}})]
+    assert "spent" in web.provider.search("cats")["error"]
+    assert web.naps == []
+
+    web.replies = [_FakeResponse(429, json_data=BUSY) for _ in range(3)]
+    assert "too many" in web.provider.search("cats")["error"]
+    assert web.replies == []
+
+
+def test_image_options_and_fallbacks_come_from_the_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "k")
+    options = {
+        "model": "openai/gpt-image-2",
+        "background": "transparent",
+        "output_format": "webp",
+        "output_compression": 0,
+        "moderation": "low",
+        "fallbacks": ["openai/gpt-image-2", "a/x", "a/y", "a/z"],
+    }
+    monkeypatch.setattr(mods["client"], "_load_config", lambda: {"image_gen": {"opengateway": options}})
+    sent: list[dict[str, Any]] = []
+
+    def _post(url, **request):
+        sent.append(request)
+        return _FakeResponse(json_data={"data": [{"b64_json": "UE5H"}]})
+
+    monkeypatch.setattr(httpx, "post", _post)
+    provider = mods["providers"].OpenGatewayImageGenProvider()
+
+    made = provider.generate("a cat", "square")
+    assert made["image"].endswith(".webp")
+    assert sent[0]["json"] == {
+        "model": "openai/gpt-image-2",
+        "prompt": "a cat",
+        "size": "1024x1024",
+        "background": "transparent",
+        "output_format": "webp",
+        "output_compression": 0,
+        "moderation": "low",
+        "extra": {"fallbacks": ["a/x", "a/y"]},
+    }
+
+    source = tmp_path / "in.png"
+    source.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    assert provider.generate("a hat", "square", image_url=str(source))["success"] is True
+    assert sent[1]["data"] == {
+        "model": "openai/gpt-image-2",
+        "prompt": "a hat",
+        "size": "1024x1024",
+        "background": "transparent",
+        "output_format": "webp",
+        "output_compression": "0",
+    }
