@@ -315,6 +315,37 @@ def _embedding_api(sizes: list[int]):
     return _post
 
 
+@pytest.mark.parametrize("request_args", [{"input": "a 1"}, {"query": "q 1", "documents": ["d 2"]}])
+@pytest.mark.parametrize("destination", ["denied", "directory"])
+def test_invalid_embedding_destination_costs_no_requests(monkeypatch, tmp_path, request_args, destination):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")
+    calls = []
+    monkeypatch.setattr(httpx, "post", _embedding_api(calls))
+    path = tmp_path
+    if destination == "denied":
+        path = tmp_path / "vectors.json"
+        monkeypatch.setattr(sys.modules["agent.file_safety"], "get_write_denied_error",
+                            lambda target, verb: "denied output" if target == str(path) else None)
+    result = json.loads(mods["tools"].handle_embed({**request_args, "output_path": str(path)}))
+    assert result["success"] is False
+    assert calls == []
+
+
+def test_embedding_destination_rechecked_after_request(monkeypatch, tmp_path):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")
+    calls = []
+    monkeypatch.setattr(httpx, "post", _embedding_api(calls))
+    path = tmp_path / "vectors.json"
+    monkeypatch.setattr(sys.modules["agent.file_safety"], "get_write_denied_error",
+                        lambda target, verb: "no longer writable" if calls else None)
+    result = json.loads(mods["tools"].handle_embed({"input": "a 1", "output_path": str(path)}))
+    assert calls == [1]
+    assert result["success"] is False and "no longer writable" in result["error"]
+    assert not path.exists()
+
+
 def test_embeddings_stay_out_of_the_conversation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     mods = _load_plugin_modules(monkeypatch, tmp_path)
     monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")
