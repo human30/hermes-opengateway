@@ -76,7 +76,7 @@ Images are checked by content before upload, so a key or `.env` file is refused 
 
 ## Chat Features
 
-- **Thinking level**: the level you choose in Hermes (`/reasoning high`, or off) is sent as `reasoning_effort`. Without a choice the model keeps its own default. When the catalog lists the levels a model takes, the nearest weaker one is used.
+- **Thinking level**: the level you choose in Hermes (`/reasoning high`, or off) is sent as `reasoning_effort`. Without a choice the model keeps its own default. When the catalog lists the levels a model takes, the nearest weaker one is used. If a model refuses a level, Hermes leaves it out and tries again.
 - **Fallback models**: name up to two models that OpenGateway tries, in order, when the chosen model fails before it starts to answer. An answer from a fallback model is billed at that model's price. This works for models on Chat Completions; Hermes has no way to add it to models that are served only on the Responses API.
 
   ```yaml
