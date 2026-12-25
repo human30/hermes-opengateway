@@ -6,8 +6,10 @@ import asyncio
 import io
 import json
 import sys
+import time
 import types
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -522,6 +524,257 @@ def test_each_key_has_its_own_balance_and_no_key_asks_nothing(llm, monkeypatch, 
     assert "first-key" not in caplog.text
 
 
+# --- Discounts and changing prices -------------------------------------------------------
+
+SANTA = "deepseek/deepseek-v4.1-flash-santa"
+NOW = 1_798_225_000  # 2026-12-25 18:56:40 UTC, in seconds.
+
+
+def _at(text: str) -> int:
+    return round(datetime.fromisoformat(text).timestamp() * 1000)
+
+
+# Taken from GET /v1/models on 2026-12-25.
+PRICING = {
+    ULTRAFAST: {
+        "prompt": "0.00000018",
+        "completion": "0.00000072",
+        "input_cache_read": "0.0000000036",
+        "list": {"prompt": "0.0000006", "completion": "0.0000024", "input_cache_read": "0.000000012"},
+        "discount_percent": "70",
+        "source": "SCHEDULE_FIXED",
+        "team_discount_stackable": True,
+        "until": "2026-12-28T01:00:00Z",
+        "next": {
+            "at": "2026-12-28T01:00:00Z",
+            "until": "2026-12-28T04:00:00Z",
+            "prompt": "0.00000036",
+            "completion": "0.00000144",
+            "input_cache_read": "0.0000000072",
+            "discount_percent": "40",
+            "source": "SCHEDULE_FIXED",
+            "team_discount_stackable": True,
+        },
+    },
+    SANTA: {
+        "prompt": "0.000000003",
+        "completion": "0.000000012",
+        "list": {"prompt": "0.0000003", "completion": "0.0000012"},
+        "discount_percent": "99",
+        "source": "MODEL_PERCENT",
+        "until": "2026-12-27T15:00:00Z",
+        "next": {
+            "at": "2026-12-27T15:00:00Z",
+            "prompt": "0.0000003",
+            "completion": "0.0000012",
+            "source": "LIST",
+        },
+    },
+    ECO: {
+        "prompt": "0.00000003",
+        "completion": "0.00000012",
+        "list": {"prompt": "0.0000003", "completion": "0.0000012"},
+        "discount_percent": "90",
+        "source": "SCHEDULE_PERCENT",
+    },
+    "openai/gpt-5.4-mini": {
+        "prompt": "0.00000075",
+        "completion": "0.0000045",
+        "list": {"prompt": "0.00000075", "completion": "0.0000045"},
+        "source": "LIST",
+    },
+}
+
+
+def _catalog(pricing: dict[str, Any]) -> dict[str, Any]:
+    return {"data": [_model(model, pricing=price) for model, price in pricing.items()]}
+
+
+def test_the_desktop_gets_each_changing_price_with_its_times(llm):
+    llm.replies["models"] = _catalog(PRICING)
+    llm.replies["models"]["data"] += [
+        _model("sionic-ai/decider-4b", "decisions", pricing=PRICING[ECO]),
+        {**_model("a/gone", pricing=PRICING[ECO]), "status": "retired"},
+    ]
+    labels = llm.profile.price_labels()
+    assert labels["age_ms"] < 1000
+    change, back, end = map(_at, ("2026-12-28T01:00:00Z", "2026-12-28T04:00:00Z", "2026-12-27T15:00:00Z"))
+    assert labels["prices"] == {
+        ULTRAFAST: [[None, change, "−70% $0.18/$0.72"], [change, back, "−40% $0.36/$1.44"]],
+        # Back at the list price there is nothing to show.
+        SANTA: [[None, end, "−99% $0.003/$0.012"], [end, None, ""]],
+        ECO: [[None, None, "−90% $0.03/$0.12"]],
+    }
+
+
+@pytest.mark.parametrize(
+    ("per_token", "text"),
+    [
+        ("0.000001188", "$1.19"),
+        ("0.000003", "$3"),
+        ("0.0000012", "$1.20"),
+        ("0.000000105", "$0.105"),
+        ("0.0000000036", "$0.0036"),
+        ("0.00000099999", "$1"),
+        (0.0000006, "$0.60"),
+        ("0.00015", "$150"),
+        ("0", "$0"),
+        ("-0.000001", None),
+        ("NaN", None),
+        ("Infinity", None),
+        ("1e-999999", None),
+        ("1e999999", None),
+        ("free", None),
+        ("", None),
+        (None, None),
+        (True, None),
+        ({}, None),
+    ],
+)
+def test_a_price_is_read_per_million_tokens(llm, per_token, text):
+    assert llm.mod._per_million(per_token) == text
+
+
+@pytest.mark.parametrize(
+    ("change", "phases"),
+    [
+        ({"prompt": None}, None),
+        ({"completion": "?"}, None),
+        ({"discount_percent": None}, None),
+        ({"discount_percent": "0"}, None),
+        ({"discount_percent": "-20"}, None),
+        ({"discount_percent": "250"}, None),
+        ({"discount_percent": 10**400}, None),
+        ({"discount_percent": "NaN"}, None),
+        ({"discount_percent": 33.3}, ["−33.3% $0.03/$0.12"]),
+        ({"until": "soon", "next": "later"}, ["−90% $0.03/$0.12"]),
+        ({"next": {"at": "2026-12-28T01:00:00Z"}}, ["−90% $0.03/$0.12"]),
+        ({"list": None}, ["−90% $0.03/$0.12"]),
+        # The regular price of a model whose next discount is already announced.
+        ({"discount_percent": None, "until": "2026-12-28T01:00:00Z"}, ["$0.03/$0.12"]),
+    ],
+)
+def test_an_odd_price_is_left_out_and_the_model_stays(llm, change, phases):
+    llm.replies["models"] = _catalog({ECO: {**PRICING[ECO], **change}, "a/b": "free", "a/c": None, "a/d": []})
+    prices = llm.profile.price_labels()["prices"]
+    assert prices.keys() <= {ECO}
+    assert ([text for _, _, text in prices[ECO]] if ECO in prices else None) == phases
+    assert llm.profile.fetch_models(api_key="k") == [ECO, "a/b", "a/c", "a/d"]
+
+
+def test_a_price_that_breaks_the_reader_does_not_break_the_model_list(llm, monkeypatch):
+    monkeypatch.setattr(llm.mod, "_changing_price", lambda pricing: 1 / 0)
+    llm.replies["models"] = _catalog(PRICING)
+    assert ECO in llm.profile.fetch_models(api_key="k")
+    assert llm.profile.price_labels() is None
+
+
+def test_prices_share_one_read_with_the_model_list_and_a_failed_read_clears_them(llm, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(llm.mod.time, "monotonic", lambda: now[0])
+    llm.replies["models"] = _catalog(PRICING)
+    llm.profile.fetch_models(api_key="k")
+    now[0] += llm.mod.PRICES_TTL_S - 1
+    assert llm.profile.price_labels()["age_ms"] == 44_000
+    assert len(llm.requests) == 1
+
+    now[0] += 1
+    assert llm.profile.price_labels()["age_ms"] == 0
+    assert len(llm.requests) == 2
+
+    now[0] += llm.mod.PRICES_TTL_S
+    llm.replies["models"] = TimeoutError("slow")
+    assert llm.profile.price_labels() is None
+    assert llm.profile.price_labels() is None
+    assert llm.profile.price_lines() is None
+    assert len(llm.requests) == 3
+
+
+def test_windows_that_ask_together_cause_one_read(llm, monkeypatch):
+    llm.replies["models"] = _catalog(PRICING)
+    read = llm.profile.fetch_models
+
+    def _slow(**kwargs):
+        time.sleep(0.05)
+        return read(**kwargs)
+
+    monkeypatch.setattr(llm.profile, "fetch_models", _slow)
+    with ThreadPoolExecutor(4) as pool:
+        replies = [job.result()["prices"] for job in [pool.submit(llm.profile.price_labels) for _ in range(4)]]
+    assert len(llm.requests) == 1
+    assert all(ECO in reply for reply in replies)
+
+
+def test_each_key_has_its_own_prices_and_no_key_asks_nothing(llm, monkeypatch):
+    key = ["first-key"]
+    monkeypatch.setattr(
+        llm.mod, "_get_env_prefer_dotenv", lambda name: key[0] if name.endswith("API_KEY") else ""
+    )
+    llm.replies["models"] = _catalog(PRICING)
+    assert ECO in llm.profile.price_labels()["prices"]
+    key[0] = "second-key"
+    llm.replies["models"] = _catalog({})
+    assert llm.profile.price_labels()["prices"] == {}
+    key[0] = ""
+    assert llm.profile.price_labels() is None
+    assert len(llm.requests) == 2
+    assert not any("key" in str(entry) for entry in llm.mod._prices)
+
+
+@pytest.fixture
+def seoul():
+    if not hasattr(time, "tzset"):
+        pytest.skip("this system cannot change its time zone")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", "Asia/Seoul")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def test_the_prices_command_names_the_next_change(llm, seoul, monkeypatch, tmp_path, capsys):
+    clock = [NOW]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock[0], tz)
+
+    monkeypatch.setattr(llm.mod, "datetime", _Clock)
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    providers = types.ModuleType("providers")
+    providers.get_provider_profile = lambda name: llm.profile
+    monkeypatch.setitem(sys.modules, "providers", providers)
+    llm.replies["models"] = _catalog(PRICING)
+
+    assert mods["cli"].handle_cli(SimpleNamespace(og_action="prices")) == 0
+    shown = capsys.readouterr().out.splitlines()
+    assert shown[0].startswith("OpenGateway prices that change")
+    assert [line.split() for line in shown[1:]] == [
+        f"{ULTRAFAST} -70% $0.18/$0.72, list $0.60/$2.40, until Dec 28 10:00 KST, then -40% $0.36/$1.44".split(),
+        f"{SANTA} -99% $0.003/$0.012, list $0.30/$1.20, until Dec 28 00:00 KST, then $0.30/$1.20".split(),
+        f"{ECO} -90% $0.03/$0.12, list $0.30/$1.20".split(),
+    ]
+    assert mods["cli"].handle_slash_command(" Prices ") == "\n".join(shown)
+
+    # Each change is applied on time, also to a list that was read before it.
+    clock[0] = _at("2026-12-28T01:00:00Z") / 1000
+    later = mods["cli"].handle_slash_command("prices").splitlines()
+    assert [line.split() for line in later[1:]] == [
+        f"{ULTRAFAST} -40% $0.36/$1.44, list $0.60/$2.40, until Dec 28 13:00 KST".split(),
+        f"{ECO} -90% $0.03/$0.12, list $0.30/$1.20".split(),
+    ]
+
+    llm.mod._prices.clear()
+    llm.replies["models"] = _catalog({})
+    assert "No chat model" in mods["cli"].handle_slash_command("prices")
+    llm.mod._prices.clear()
+    llm.replies["models"] = TimeoutError("slow")
+    assert "could not be read" in mods["cli"].handle_slash_command("prices")
+    providers.get_provider_profile = lambda name: None
+    assert "needs Hermes 1.1.0" in mods["cli"].handle_slash_command("prices")
+
+
 def _load_route(monkeypatch, profile):
     """``dashboard/plugin_api.py`` with a stand-in for FastAPI, which CI does not install."""
     routes = {}
@@ -541,18 +794,24 @@ def _load_route(monkeypatch, profile):
     return routes
 
 
-def test_the_desktop_route_answers_with_the_amount_only(monkeypatch, caplog):
+def test_the_desktop_routes_answer_with_amounts_only(monkeypatch, caplog):
     caplog.set_level("DEBUG")
-    ask = _load_route(monkeypatch, SimpleNamespace(balance_text=lambda: "$12.34"))["/balance"]
-    assert asyncio.run(ask()) == {"balance": "$12.34"}
+    prices = {"age_ms": 5, "prices": {ECO: [[None, None, "−90% $0.03/$0.12"]]}}
+    routes = _load_route(monkeypatch, SimpleNamespace(balance_text=lambda: "$12.34", price_labels=lambda: prices))
+    assert asyncio.run(routes["/balance"]()) == {"balance": "$12.34"}
+    assert asyncio.run(routes["/prices"]()) == prices
 
     def _broken():
         raise RuntimeError("Bearer secret-key")
 
-    ask = _load_route(monkeypatch, SimpleNamespace(balance_text=_broken))["/balance"]
-    assert asyncio.run(ask()) == {"balance": None}
-    ask = _load_route(monkeypatch, None)["/balance"]
-    assert asyncio.run(ask()) == {"balance": None}
+    for profile in (
+        SimpleNamespace(balance_text=_broken, price_labels=_broken),
+        SimpleNamespace(balance_text=lambda: None, price_labels=lambda: None),
+        None,
+    ):
+        routes = _load_route(monkeypatch, profile)
+        assert asyncio.run(routes["/balance"]()) == {"balance": None}
+        assert asyncio.run(routes["/prices"]()) == {"prices": None}
     assert "secret-key" not in caplog.text
 
 
@@ -566,5 +825,6 @@ def test_every_part_has_the_same_name_and_version():
     assert "id: 'opengateway'" in desktop
     assert f"version: {manifest['version']}" in plugin
     assert f"version: '{manifest['version']}'" in desktop
+    assert f"version: {manifest['version']}" in (root / "llm_provider" / "plugin.yaml").read_text().splitlines()
     for part in (manifest["api"], manifest["entry"]):
         assert (root / "dashboard" / part).is_file()

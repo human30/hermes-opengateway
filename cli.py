@@ -60,6 +60,20 @@ def _llm_provider_loaded() -> bool:
         return False
 
 
+def _price_lines() -> list[str]:
+    """The chat models whose price changes, with today's price and the next change."""
+    if not _llm_provider_loaded():
+        return [_LLM_MISSING]
+    from providers import get_provider_profile
+
+    lines = get_provider_profile("opengateway").price_lines()
+    if lines is None:
+        return ["The prices could not be read. `hermes opengateway status` checks the key and the connection."]
+    if not lines:
+        return ["No chat model is discounted now or due to change its price."]
+    return ["OpenGateway prices that change (USD per 1M input/output tokens):", *(f"  {line}" for line in lines)]
+
+
 def _fetch_credits(base_url: str, key: str) -> dict[str, Any]:
     resp = httpx.get(f"{base_url}/credits", headers=auth_headers(key), timeout=DEFAULT_TIMEOUT)
     if resp.status_code != 200:
@@ -266,6 +280,11 @@ def _cmd_models(args: Any) -> int:
     return 0
 
 
+def _cmd_prices(args: Any) -> int:
+    print("\n".join(_price_lines()))
+    return 0
+
+
 def setup_cli(parser: Any) -> None:
     sub = parser.add_subparsers(dest="og_action")
 
@@ -285,6 +304,9 @@ def setup_cli(parser: Any) -> None:
     p_models.add_argument("--public", action="store_true", help="Browse the full public catalog instead of key-allowed models")
     p_models.set_defaults(func=_cmd_models)
 
+    p_prices = sub.add_parser("prices", help="Show current discounts, prices and their next change")
+    p_prices.set_defaults(func=_cmd_prices)
+
     p_video = sub.add_parser("video", help="Download the video of a job that was already submitted")
     p_video.add_argument("job_id", help="Job id from the video_generate error message")
     p_video.set_defaults(func=_cmd_video)
@@ -298,14 +320,18 @@ def handle_cli(args: Any) -> int:
         return _cmd_login(args)
     if action == "models":
         return _cmd_models(args)
+    if action == "prices":
+        return _cmd_prices(args)
     if action == "video":
         return _cmd_video(args)
     return _cmd_status(args)
 
 
 def handle_slash_command(raw_args: str = "") -> str:
-    """Read-only ``/opengateway`` status command (refuses secrets passed in chat)."""
+    """Read-only ``/opengateway`` command: status or prices (refuses secrets passed in chat)."""
     text = (raw_args or "").strip()
+    if text.lower() == "prices":
+        return "\n".join(_price_lines())
     if text and text.lower() not in ("status", "help"):
         return (
             "Do not paste API keys into chat messages (chat transcripts are saved).\n"

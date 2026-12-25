@@ -45,6 +45,7 @@ Check status and available models at any time:
 hermes opengateway status
 hermes opengateway models --endpoint chat_completions
 hermes opengateway models --public
+hermes opengateway prices           # current discounts and when they change
 hermes opengateway video <job-id>   # download the video of a job that was already submitted
 ```
 
@@ -93,11 +94,18 @@ Images are checked by content before upload, so a key or `.env` file is refused 
 - **Context window**: taken from OpenGateway's catalog, so Hermes compacts a long chat at the right point (`moonshotai/kimi-k3-ultrafast` has 262,144 tokens here, not 1,048,576).
 - **Cost**: Hermes shows the amount OpenGateway reports for each call (`usage.cost`), including scheduled prices and long-context surcharges.
 - **`/usage`**: shows the balance, model credits and the key's spending limits.
-- **Balance in the model list**: Hermes Desktop can show the balance, such as `$12.34`, beside each OpenGateway model. There is nothing to set up but the switch: turn on **OpenGateway balance** in **Capabilities → Plugins** (press **Rescan** there if it is not listed yet).
+- **Balance in the model list**: Hermes Desktop can show the balance, such as `$12.34`, beside each OpenGateway model. There is nothing to set up but the switch: turn on **OpenGateway balance and prices** in **Capabilities → Plugins** (press **Rescan** there if it is not listed yet).
   - It is the balance of the agent whose chat is in focus, read with that agent's own key.
   - It is read in the background from `GET /v1/credits`, which is free: every five minutes, and within a minute or so of a chat reply. The list never waits for it.
   - When the balance can't be read, nothing is shown, not an old amount. If OpenGateway refused the key, `/usage` says so.
   - With a remote Hermes, install the plugin on the computer that runs the Desktop app too.
+- **Current discounts in the model list**: the same switch shows the price of a model whose price changes, such as `−70% $0.18/$0.72`: 70% off now, $0.18 per million input tokens and $0.72 per million output tokens. Hermes has room for one label per model, so this one takes the balance's place on that model.
+  - A model gets the label while it is discounted, or when OpenGateway has announced its next price. All others keep the balance.
+  - Prices are read from `GET /v1/models` when you open the list, in the background. A list that was read within the last minute is used again, and nothing is read while the list is closed.
+  - A change that OpenGateway has announced shows at its time, also in a list that is already open.
+  - A price that can't be read, or is more than ten minutes old, is not shown.
+  - It is the price in OpenGateway's catalog. Surcharges for long inputs and discounts of your own team are not in it. The cost that Hermes records is always the amount OpenGateway reports for the call.
+- **`/opengateway prices`** (in a terminal, `hermes opengateway prices`): the same prices with the list price, when each one ends, and what comes next.
 - **Percentage beside the provider name** (optional): Hermes can draw only percentages there, such as `80% left`, so it needs something to measure against. One of these is enough; with both, the badge shows the one closer to its end:
   - a daily, weekly or monthly spending limit on the API key, set in the OpenGateway console, or
   - `full_balance_usd`, the balance you count as full, such as your usual top-up. With `50` and $12.50 left, the badge says `25% left` and the tooltip `Balance $12.50 of $50.00`. It is off by default.
