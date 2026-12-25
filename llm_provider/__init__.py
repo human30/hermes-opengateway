@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +31,7 @@ CATALOG_LOOKUP_TTL_S = 300.0
 CATALOG_LOOKUP_TIMEOUT_S = 5.0
 BALANCE_TTL_S = 45.0
 BALANCE_TIMEOUT_S = 8.0
+PRICES_TTL_S = 45.0
 
 # Models that OpenGateway serves on /v1/responses only (catalog of 2026-12-25). Hermes
 # asks for a model's wire without network access, so a saved model must be known from
@@ -53,6 +55,9 @@ _context_windows: dict[str, int] = {}
 _efforts: dict[str, tuple[str, ...]] = {}
 # When and what each account's balance was last read as, by a hash of its key and address.
 _balances: dict[str, tuple[float, str | None]] = {}
+# When each account's catalog was last read and the prices in it, by the same kind of hash.
+_prices: dict[str, tuple[float, dict[str, list[dict[str, Any]]] | None]] = {}
+_prices_lock = threading.Lock()
 
 # A router ID that picks one of two tiers per request. OpenGateway serves it but leaves it
 # out of /v1/models: https://opengateway.ai/docs/gateway/ultrafast
@@ -268,6 +273,84 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _per_million(value: Any) -> str | None:
+    """A price in USD per token as the price of a million, such as ``$0.18``, or None when it isn't one.
+
+    Two decimals, as Hermes writes prices. A smaller price keeps three digits, so that it
+    does not read as nothing.
+    """
+    try:
+        amount = Decimal(str(value)) * 1_000_000
+    except ArithmeticError:
+        return None
+    if not amount.is_finite() or amount < 0 or (amount and not -6 <= amount.adjusted() <= 5):
+        return None
+    whole, _, cents = f"{amount:.{max(2, 2 - amount.adjusted())}f}".partition(".")
+    return f"${whole}.{cents.rstrip('0'):0<2}"
+
+
+def _price_phase(
+    pricing: Any, start: datetime | None = None, regular: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """What a catalog ``pricing`` block charges, from ``start`` until its own end, or None without prices.
+
+    ``pricing`` in the answer has the fields that Hermes' model list draws. ``regular`` is the
+    same for the list price, which only a discounted price names.
+    """
+    if not isinstance(pricing, dict):
+        return None
+    rates = {
+        name: _per_million(pricing.get(field))
+        for name, field in (("input", "prompt"), ("output", "completion"), ("cache", "input_cache_read"))
+    }
+    if not rates["input"] or not rates["output"]:
+        return None
+    price: dict[str, Any] = {**rates, "free": rates["input"] == rates["output"] == "$0.00"}
+    try:
+        percent = float(pricing.get("discount_percent"))
+    except (TypeError, ValueError, OverflowError):
+        percent = 0.0
+    if 0 < percent <= 100:
+        percent = round(percent, 1)
+        price["discount_percent"] = int(percent) if percent.is_integer() else percent
+        if regular:
+            price.update(was_input=regular["pricing"]["input"], was_output=regular["pricing"]["output"])
+    return {"from": start, "until": _parse_time(pricing.get("until")), "pricing": price}
+
+
+def _price_phases(pricing: Any) -> list[dict[str, Any]]:
+    """A model's price now and, when the catalog announces a change, the price after it.
+
+    ``GET /v1/models`` carries these fields, but OpenGateway does not document them, so
+    anything missing or odd means that the model has no such price.
+    """
+    regular = _price_phase(pricing.get("list")) if isinstance(pricing, dict) else None
+    now = _price_phase(pricing, None, regular)
+    if not now:
+        return []
+    upcoming = pricing.get("next") if isinstance(pricing.get("next"), dict) else {}
+    change = _parse_time(upcoming.get("at"))
+    now["until"] = now["until"] or change
+    following = _price_phase(upcoming, change or now["until"], regular) if now["until"] else None
+    return [now, following] if following else [now]
+
+
+def _catalog_prices(items: list[Any]) -> dict[str, list[dict[str, Any]]] | None:
+    """The prices of a catalog's chat models. The model list never fails over a price."""
+    try:
+        prices = {str(item["id"]): _price_phases(item.get("pricing")) for item in items if _is_llm(item)}
+    except Exception as exc:
+        logger.debug("OpenGateway: the catalog's prices could not be read: %s", type(exc).__name__)
+        return None
+    return {model: phases for model, phases in prices.items() if phases}
+
+
+def _price_text(price: dict[str, Any]) -> str:
+    """A price as a line of text has it, such as ``-70% $0.18/$0.72``."""
+    percent = price.get("discount_percent")
+    return f"{f'-{percent}% ' if percent else ''}{price['input']}/{price['output']}"
+
+
 def _balance_window(data: dict[str, Any]) -> dict[str, Any] | None:
     """The balance as a share of ``full_balance_usd``, or None when that is not set.
 
@@ -329,6 +412,20 @@ def _usage_parts(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]
                 }
             )
     return windows, lines
+
+
+def _account(url: str, key: str) -> str:
+    """Names an account's reading without holding its key."""
+    return hashlib.sha256(f"{url}\n{key}".encode()).hexdigest()
+
+
+def _milliseconds(when: datetime | None) -> int | None:
+    return None if when is None else round(when.timestamp() * 1000)
+
+
+def _local_time(when: datetime) -> str:
+    local = when.astimezone()
+    return f"{local:%b} {local.day} {local:%H:%M %Z}".rstrip()
 
 
 def _is_llm(item: Any) -> bool:
@@ -465,7 +562,7 @@ class OpenGatewayProfile(ProviderProfile):
         if not resolved:
             return None
         url = f"{self._effective_base_url()}/credits"
-        account = hashlib.sha256(f"{url}\n{resolved[0]}".encode()).hexdigest()
+        account = _account(url, resolved[0])
         read_at, text = _balances.get(account, (-math.inf, None))
         if time.monotonic() - read_at < BALANCE_TTL_S:
             return text
@@ -476,6 +573,70 @@ class OpenGatewayProfile(ProviderProfile):
             text = None
         _balances[account] = (time.monotonic(), text)
         return text
+
+    def _price_table(self) -> tuple[float, dict[str, list[dict[str, Any]]]] | None:
+        """The prices in this profile's catalog and their age in seconds, or None without a reading.
+
+        A reading is reused for 45 seconds, also one that Hermes caused by listing the models.
+        Several windows can ask at once, so they wait for one another's reading.
+        """
+        resolved = self.resolve_api_key_secret()
+        if not resolved:
+            return None
+        account = _account(f"{self._effective_base_url()}/models", resolved[0])
+        with _prices_lock:
+            read_at, table = _prices.get(account, (-math.inf, None))
+            if time.monotonic() - read_at >= PRICES_TTL_S:
+                asked_at = time.monotonic()
+                if self.fetch_models(api_key=resolved[0]) is None:
+                    _prices[account] = (asked_at, None)
+                read_at, table = _prices[account]
+        return None if table is None else (max(0.0, time.monotonic() - read_at), table)
+
+    def model_prices(self) -> dict[str, Any] | None:
+        """What the Desktop half shows as the models' prices, or None when they can't be read now.
+
+        Each model has one or two prices in the form that Hermes draws, with the time that each
+        holds in milliseconds since 1970 and None for an open end. So a price can change on time
+        without another reading.
+        """
+        reading = self._price_table()
+        if not reading:
+            return None
+        age, table = reading
+        return {
+            "age_ms": round(age * 1000),
+            "prices": {
+                model: [
+                    {**phase, "from": _milliseconds(phase["from"]), "until": _milliseconds(phase["until"])}
+                    for phase in phases
+                ]
+                for model, phases in table.items()
+            },
+        }
+
+    def price_lines(self) -> list[str] | None:
+        """The discounted and soon changing prices as text, or None when they can't be read."""
+        reading = self._price_table()
+        if not reading:
+            return None
+        now = datetime.now(timezone.utc)
+        rows = []
+        for model, phases in reading[1].items():
+            phases = [phase for phase in phases if not phase["until"] or now < phase["until"]]
+            if not phases or not (phases[0]["pricing"].get("discount_percent") or phases[0]["until"]):
+                continue
+            price = phases[0]["pricing"]
+            text = _price_text(price)
+            if price.get("was_input"):
+                text += f", list {price['was_input']}/{price['was_output']}"
+            if phases[0]["until"]:
+                text += f", until {_local_time(phases[0]['until'])}"
+            if len(phases) > 1:
+                text += f", then {_price_text(phases[1]['pricing'])}"
+            rows.append((model, text))
+        width = max((len(model) for model, _ in rows), default=0)
+        return [f"{model:<{width}}  {text}" for model, text in rows]
 
     def resolve_api_key_secret(self) -> tuple[str, str] | None:
         direct = _get_env_prefer_dotenv("OPENGATEWAY_API_KEY")
@@ -542,12 +703,15 @@ class OpenGatewayProfile(ProviderProfile):
             resolved = self.resolve_api_key_secret()
             if resolved:
                 token = resolved[0]
+        url = f"{self._effective_base_url(base_url)}/models"
+        asked_at = time.monotonic()
         try:
-            data = self._get_json(f"{self._effective_base_url(base_url)}/models", token, timeout=timeout)
+            data = self._get_json(url, token, timeout=timeout)
             items = data if isinstance(data, list) else data.get("data", [])
             if not isinstance(items, list):
                 return None
             _learn_catalog(items)
+            _prices[_account(url, token)] = (asked_at, _catalog_prices(items))
             return _llm_ids(items)
         except Exception as exc:
             logger.debug("fetch_models(opengateway): %s", exc)

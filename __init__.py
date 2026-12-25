@@ -109,13 +109,13 @@ def register(ctx) -> None:
             "Configure and inspect OpenGateway (LLM, TTS, STT, image, video, decisions, embeddings)",
             setup_cli,
             handle_cli,
-            description="Manage OPENGATEWAY_API_KEY, inspect balance, and list available OpenGateway models.",
+            description="Manage OPENGATEWAY_API_KEY, inspect balance and discounts, and list available OpenGateway models.",
         )
 
     if callable(getattr(ctx, "register_command", None)):
         ctx.register_command(
             "opengateway",
             handle_slash_command,
-            description="Show OpenGateway balance and active capabilities (read-only)",
-            args_hint="[status]",
+            description="Show OpenGateway balance and active capabilities, or current discounts (read-only)",
+            args_hint="[status|prices]",
         )
