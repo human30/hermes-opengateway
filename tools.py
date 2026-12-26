@@ -517,9 +517,17 @@ def _call_embeddings_batch(
     return vectors, usage
 
 
-def _write_json_file(path: str, data: dict[str, Any]) -> str:
+def _checked_output_path(path: str) -> str:
     abs_path = os.path.abspath(os.path.expanduser(path))
     _guard_local_write(abs_path)
+    if os.path.isdir(abs_path):
+        raise IsADirectoryError(f"Embedding output_path is a directory: {abs_path}")
+    return abs_path
+
+
+def _write_json_file(path: str, data: dict[str, Any]) -> str:
+    # Keep the write-time check; the policy or destination can change during the request.
+    abs_path = _checked_output_path(path)
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -547,6 +555,10 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
                 "Both 'query' and 'documents' must be provided together for ranking mode",
                 code="invalid_request",
             )
+
+        if output_path:
+            # Reject a known unusable destination before making any billable requests.
+            output_path = _checked_output_path(output_path)
 
         # Mode 1: Semantic similarity ranking (query + documents).
         if query is not None and documents is not None:
