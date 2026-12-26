@@ -190,6 +190,19 @@ web:
     model: openai/gpt-5.4-mini   # any model on /v1/responses that can search the web
 ```
 
+## Media prices
+
+Hermes shows a price beside the image and video models in `hermes tools` and in its settings. OpenGateway's catalog has prices per token and per second of video only, and says 0 for a model that is billed by another unit. Those models are not free. For the ones known so far, the plugin shows the price on the model's own page, read on 2026-12-26:
+
+| Model | Price |
+| --- | --- |
+| `sionic-ai/flux-3-image-klein` (the default image model) | $0.01 per image |
+| `sionic-ai/sensenova-u1.6` | $0.03 per image |
+| `sionic-ai/qwen3-tts-1.7b` | $10 per 1M characters |
+| `sionic-ai/qwen3-asr-1.7b` | $0.002 per minute |
+
+A newer model of this kind shows no price until it is added here. Current prices are on [opengateway.ai/models](https://opengateway.ai/models).
+
 ## Tools (`toolset: opengateway`)
 
 | Tool | Endpoint | Notes |
@@ -197,7 +210,7 @@ web:
 | `opengateway_decide` | `POST /v1/decisions` | Supports `noul`, `choice`, `score` (1–64 questions). Auto-selects `sionic-ai/jev-omni` when `images` or `videos` are supplied. Enforces 20 MiB per item / 32 MiB combined. |
 | `opengateway_embed` | `POST /v1/embeddings` | Direct mode (`input`) or ranking mode (`query` + `documents` cosine similarity). Supports `input_type` (`document`/`query`), optional `dimensions`, and write-guarded `output_path`. Splits more than 128 inputs over several requests. Raw vectors are returned only with `include_vectors: true`. |
 | `opengateway_credits` | `GET /v1/credits` | Free balance, model credits, and key spending-limit lookup. |
-| `opengateway_models` | `GET /v1/models` | 5-minute cached catalog (key-scoped by default, or `scope: "public"`), filterable by `endpoint`, modalities, `search`, and `include_retired`. Context window and prices are included when at most 20 models match, or with `details: true`. |
+| `opengateway_models` | `GET /v1/models` | 5-minute cached catalog (key-scoped by default, or `scope: "public"`), filterable by `endpoint`, modalities, `search`, and `include_retired`. Context window and prices are included when at most 20 models match, or with `details: true`. For a model billed per image, character or minute, the price is the one on its page (see [Media prices](#media-prices)). |
 | `opengateway_generation_cost` | `GET /v1/generation` | Free confirmed USD ledger lookup; retries briefly while a new charge is not recorded yet. |
 
 ## License

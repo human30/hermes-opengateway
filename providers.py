@@ -23,6 +23,7 @@ if __package__:
     from .client import (
         DEFAULT_TIMEOUT,
         TRANSIENT_STATUSES,
+        UNIT_PRICES,
         allowlist_hint,
         auth_headers,
         extract_error_message,
@@ -44,6 +45,7 @@ else:
     from client import (
         DEFAULT_TIMEOUT,
         TRANSIENT_STATUSES,
+        UNIT_PRICES,
         allowlist_hint,
         auth_headers,
         extract_error_message,
@@ -147,8 +149,16 @@ _IMAGE_SIZE_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
 _MAX_IMAGE_REFS = 16
 _IMAGE_OPTIONS = ("quality", "output_format", "background", "output_compression", "moderation")
 _FALLBACK_IMAGE_MODELS: list[dict[str, Any]] = [
-    {"id": "sionic-ai/flux-3-image-klein", "display": "flux-3-image-klein", "price": "free"},
-    {"id": "sionic-ai/sensenova-u1.6", "display": "sensenova-u1.6", "price": "free"},
+    {
+        "id": "sionic-ai/flux-3-image-klein",
+        "display": "flux-3-image-klein",
+        "price": UNIT_PRICES["sionic-ai/flux-3-image-klein"],
+    },
+    {
+        "id": "sionic-ai/sensenova-u1.6",
+        "display": "sensenova-u1.6",
+        "price": UNIT_PRICES["sionic-ai/sensenova-u1.6"],
+    },
     {"id": "openai/gpt-image-2.6-flare", "display": "gpt-image-2.6-flare"},
     {"id": "openai/gpt-image-2.6-sunburst", "display": "gpt-image-2.6-sunburst"},
     {"id": "openai/gpt-image-2.5-flare", "display": "gpt-image-2.5-flare"},
@@ -275,7 +285,7 @@ class OpenGatewayTTSProvider(TTSProvider):
     def list_models(self) -> list[dict[str, Any]]:
         return models_for_endpoint(
             "audio_speech",
-            [{"id": DEFAULT_TTS_MODEL, "display": "Qwen3 TTS 1.7B"}],
+            [{"id": DEFAULT_TTS_MODEL, "display": "Qwen3 TTS 1.7B", "price": UNIT_PRICES[DEFAULT_TTS_MODEL]}],
         )
 
     def default_model(self) -> Optional[str]:
@@ -394,7 +404,7 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
     def list_models(self) -> list[dict[str, Any]]:
         return models_for_endpoint(
             "audio_transcriptions",
-            [{"id": DEFAULT_STT_MODEL, "display": "Qwen3 ASR 1.7B"}],
+            [{"id": DEFAULT_STT_MODEL, "display": "Qwen3 ASR 1.7B", "price": UNIT_PRICES[DEFAULT_STT_MODEL]}],
         )
 
     def default_model(self) -> Optional[str]:

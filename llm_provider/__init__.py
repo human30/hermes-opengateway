@@ -335,10 +335,24 @@ def _price_phases(pricing: Any) -> list[dict[str, Any]]:
     return [now, following] if following else [now]
 
 
+def _chat_prices(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """The prices of a chat model, or none when they say 0 and it also makes images, audio or video.
+
+    The catalog says 0 where something other than tokens is billed, so that is not a free model.
+    """
+    phases = _price_phases(item.get("pricing"))
+    modalities = item.get("modalities")
+    outputs = modalities.get("output") if isinstance(modalities, dict) else None
+    if isinstance(outputs, list) and any(output not in ("text", "decision") for output in outputs):
+        if any(phase["pricing"]["free"] for phase in phases):
+            return []
+    return phases
+
+
 def _catalog_prices(items: list[Any]) -> dict[str, list[dict[str, Any]]] | None:
     """The prices of a catalog's chat models. The model list never fails over a price."""
     try:
-        prices = {str(item["id"]): _price_phases(item.get("pricing")) for item in items if _is_llm(item)}
+        prices = {str(item["id"]): _chat_prices(item) for item in items if _is_llm(item)}
     except Exception as exc:
         logger.debug("OpenGateway: the catalog's prices could not be read: %s", type(exc).__name__)
         return None

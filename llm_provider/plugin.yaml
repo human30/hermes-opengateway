@@ -1,5 +1,5 @@
 name: opengateway-provider
 kind: model-provider
-version: 0.8.1
+version: 0.8.2
 description: "OpenGateway LLM provider (100+ models via one API key)"
 author: human30

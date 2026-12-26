@@ -37,6 +37,17 @@ OVERLOAD_ATTEMPTS = 3
 OVERLOAD_WAIT_CAP_S = 10.0
 MAX_SINGLE_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_MEDIA_BYTES = 32 * 1024 * 1024
+# The catalog prices tokens and seconds of video. It says 0 for a model that is billed by
+# another unit, so these are from the models' own pages on opengateway.ai/models (2026-12-26).
+UNIT_PRICES = {
+    "sionic-ai/flux-3-image-klein": "$0.01/image",
+    "sionic-ai/sensenova-u1.6": "$0.03/image",
+    "sionic-ai/qwen3-tts-1.7b": "$10/1M chars",
+    "sionic-ai/qwen3-asr-1.7b": "$0.002/min",
+}
+# What is billed by the token. Only there does a token price of 0 mean that a model is free.
+_TOKEN_ENDPOINTS = frozenset({"chat_completions", "messages", "responses", "decisions", "embeddings"})
+_TOKEN_OUTPUTS = frozenset({"text", "decision", "embedding"})
 
 _catalog_lock = threading.Lock()
 _catalog_cache: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] = {}
@@ -402,7 +413,37 @@ def _fetch_models_for_picker() -> list[dict[str, Any]] | None:
     return list(stale[1]) if stale else None
 
 
-def _format_price_hint(pricing: Any) -> str:
+def _is_number(value: Any, number: float) -> bool:
+    try:
+        return float(value) == number
+    except (TypeError, ValueError):
+        return False
+
+
+def _zero_per_token(pricing: dict[str, Any]) -> bool:
+    return _is_number(pricing.get("prompt"), 0) and _is_number(pricing.get("completion"), 0)
+
+
+def unit_price(item: dict[str, Any]) -> str | None:
+    """What a model costs whose token prices of 0 say nothing, or None when its prices do say it.
+
+    ``""`` means that the price is not known. Such a model is not free.
+    """
+    pricing = item.get("pricing")
+    if not isinstance(pricing, dict) or pricing.get("video_per_second") or not _zero_per_token(pricing):
+        return None
+    if _is_number(pricing.get("discount_percent"), 100):
+        return None
+    endpoints, modalities = item.get("endpoints"), item.get("modalities")
+    outputs = modalities.get("output") if isinstance(modalities, dict) else None
+    by_token = isinstance(endpoints, list) and endpoints and all(str(e) in _TOKEN_ENDPOINTS for e in endpoints)
+    if by_token and all(str(o) in _TOKEN_OUTPUTS for o in (outputs if isinstance(outputs, list) else ())):
+        return None
+    return UNIT_PRICES.get(str(item.get("id")), "")
+
+
+def _format_price_hint(item: dict[str, Any]) -> str:
+    pricing = item.get("pricing")
     if not isinstance(pricing, dict):
         return ""
     vps = pricing.get("video_per_second")
@@ -416,11 +457,11 @@ def _format_price_hint(pricing: Any) -> str:
         if vals:
             lo, hi = min(vals), max(vals)
             return f"${lo:g}/s" if lo == hi else f"${lo:g}–${hi:g}/s"
-    prompt = pricing.get("prompt")
-    completion = pricing.get("completion")
-    if str(prompt) == "0" and str(completion) == "0":
-        return "free"
-    return ""
+        return ""
+    price = unit_price(item)
+    if price is None:
+        return "free" if _zero_per_token(pricing) else ""
+    return price
 
 
 def _humanize_model_id(model_id: str) -> str:
@@ -447,7 +488,7 @@ def models_for_endpoint(
             "id": str(item["id"]),
             "display": _humanize_model_id(str(item["id"])),
         }
-        price = _format_price_hint(item.get("pricing"))
+        price = _format_price_hint(item)
         if price:
             entry["price"] = price
         modalities = item.get("modalities")
