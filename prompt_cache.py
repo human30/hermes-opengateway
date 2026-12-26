@@ -1,13 +1,17 @@
-"""Prompt-cache tuning for OpenGateway's automatic prefix cache, DeepSeek above all.
+"""Prompt-cache tuning for OpenGateway: prices for every model, keep-alives for DeepSeek only.
 
 DeepSeek bills a cached token at a fiftieth of a new one. Hermes already keeps idle chats warm,
 compares what that costs with what it saves, and stops by itself. On OpenGateway that never ran
-(checked against Hermes 1.1.1). Two small adapters fix it:
+(checked against Hermes 1.1.1). Four small adapters fix it:
 
 - Prices: Hermes takes ``modalities.input`` for a price, fails on the list in it and loses the
   whole catalog. Without prices it never warms a cache and shows no cost.
-- Idle compaction: with prices known, Hermes would also summarise a large idle chat. That pays
-  for dear models. On DeepSeek the summary costs more than re-reading the chat, and loses detail.
+- Keep-alives: with prices known, Hermes would warm every model that has a cache price. On a dear
+  model that is wasted money whenever nobody comes back to the chat, so only DeepSeek is warmed.
+- Fallbacks: a keep-alive repeats the whole request, ``fallback_models`` included. Without them it
+  can't be answered, and billed, by another model while DeepSeek is down.
+- Idle compaction: Hermes summarises a large idle chat once its keep-alives are over. On DeepSeek
+  that costs more than re-reading the chat, and loses detail. Other models get no keep-alives.
 
 The cache lifetime is left to Hermes, which assumes 30 minutes. OpenGateway documents five, but
 on 2026-12-25 Eco and UltraFast still had every probed prefix after 58 minutes without a read.
@@ -31,6 +35,7 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 GATEWAY_HOST = "apis.opengateway.ai"
+_WARMER = "agent.prompt_cache_lifecycle.warmer"
 _MARK = "_opengateway_cache_tuning"
 _lock = threading.Lock()
 _installed: list[tuple[Any, str, Callable[..., Any], Callable[..., Any]]] = []
@@ -56,33 +61,77 @@ def _is_gateway(base_url: Any) -> bool:
     return (urlparse(str(base_url or "")).hostname or "").lower() == GATEWAY_HOST
 
 
+def _on_gateway(agent: Any) -> bool:
+    return getattr(agent, "provider", "") == "opengateway" or _is_gateway(getattr(agent, "base_url", ""))
+
+
+def _is_deepseek(model: Any) -> bool:
+    return str(model or "").startswith("deepseek/")
+
+
+def _limited() -> bool:
+    """Whether keep-alives are held to DeepSeek. Prices start them, so a Hermes that has keep-alives
+    but not the function that ``_deepseek_only`` wraps gets no prices either."""
+    warmer = sys.modules.get(_WARMER)
+    if warmer is None:
+        return True
+    install()
+    return getattr(getattr(warmer, "learned_window", None), _MARK, False)
+
+
 def _prices(original: Callable[..., Any]) -> Callable[..., Any]:
     def extract(payload: Any) -> Any:
         try:
             return original(payload)
         except TypeError:
             pricing = payload.get("pricing") if isinstance(payload, dict) else None
-            if not enabled():
+            if not enabled() or not _limited():
                 raise
             return original(pricing) if isinstance(pricing, dict) else {}
 
     return extract
 
 
+def _deepseek_only(original: Callable[..., Any]) -> Callable[..., Any]:
+    """Hermes asks this before it arms any keep-alive: idle, during a tool, or during a long reply."""
+
+    def window(agent: Any, *args: Any, **kwargs: Any) -> Any:
+        if _on_gateway(agent) and not _is_deepseek(getattr(agent, "model", "")) and enabled():
+            return None, "only DeepSeek is kept warm on OpenGateway"
+        return original(agent, *args, **kwargs)
+
+    return window
+
+
+def _no_fallbacks(original: Callable[..., Any]) -> Callable[..., Any]:
+    def replay(api_kwargs: Any, model: Any, *args: Any, **kwargs: Any) -> Any:
+        request = original(api_kwargs, model, *args, **kwargs)
+        body = request.get("extra_body")
+        extra = body.get("extra") if isinstance(body, dict) else None
+        if isinstance(extra, dict) and "fallbacks" in extra and _is_deepseek(model) and enabled():
+            kept = {key: value for key, value in extra.items() if key != "fallbacks"}
+            body = {key: value for key, value in body.items() if key != "extra"}
+            request = {**request, "extra_body": {**body, "extra": kept} if kept else body}
+        return request
+
+    return replay
+
+
 def _idle_compaction(original: Callable[..., Any]) -> Callable[..., Any]:
     def reason(agent: Any, *args: Any, **kwargs: Any) -> str:
         why = original(agent, *args, **kwargs)
-        cheap = str(getattr(agent, "model", "") or "").startswith("deepseek/")
-        if why == "due" and cheap and _is_gateway(getattr(agent, "base_url", "")) and enabled():
-            return "cached_reads_cheaper"
+        if why == "due" and _on_gateway(agent) and enabled():
+            return "cached_reads_cheaper" if _is_deepseek(getattr(agent, "model", "")) else "not_kept_warm"
         return why
 
     return reason
 
 
 _ADAPTERS = (
+    (_WARMER, "learned_window", _deepseek_only),
+    (_WARMER, "bounded_chat_replay", _no_fallbacks),
+    (_WARMER, "_compaction_reason", _idle_compaction),
     ("agent.model_metadata", "_extract_pricing", _prices),
-    ("agent.prompt_cache_lifecycle.warmer", "_compaction_reason", _idle_compaction),
 )
 
 
