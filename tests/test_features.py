@@ -676,6 +676,19 @@ def test_an_odd_price_field_is_left_out_and_the_model_stays(llm, change, phases)
     assert llm.profile.fetch_models(api_key="k") == [ECO, "a/b", "a/c", "a/d"]
 
 
+def test_a_chat_model_that_makes_images_is_not_free_at_zero_per_token(llm):
+    free = {"prompt": "0", "completion": "0"}
+    llm.replies["models"] = {
+        "data": [
+            _model("a/chat", pricing=free, modalities={"output": ["text"]}),
+            _model("a/paint", pricing=free, modalities={"output": ["text", "image"]}),
+            _model("a/paid", pricing=PRICING[ECO], modalities={"output": ["text", "image"]}),
+        ]
+    }
+    prices = llm.profile.model_prices()["prices"]
+    assert {model: phases[0]["pricing"]["free"] for model, phases in prices.items()} == {"a/chat": True, "a/paid": False}
+
+
 def test_a_price_that_breaks_the_reader_does_not_break_the_model_list(llm, monkeypatch):
     monkeypatch.setattr(llm.mod, "_price_phases", lambda pricing: 1 / 0)
     llm.replies["models"] = _catalog(PRICING)

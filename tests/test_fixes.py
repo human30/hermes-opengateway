@@ -397,6 +397,102 @@ def test_model_list_is_compact_until_narrowed(monkeypatch: pytest.MonkeyPatch, t
     assert json.loads(models({"search": "m20"}))["models"][0]["pricing"] == {"prompt": "1"}
 
 
+def _media(model: str, endpoint: str, output: str, **pricing) -> dict:
+    """A catalog entry as GET /v1/models had it on 2026-12-26: 0 per token, whatever the model costs."""
+    zero = {"prompt": "0", "completion": "0"}
+    return {
+        "id": model,
+        "status": "active",
+        "endpoints": [endpoint],
+        "modalities": {"input": ["text"], "output": [output]},
+        "pricing": {**zero, "list": zero, "source": "LIST", "team_discount_stackable": True, **pricing},
+    }
+
+
+FLUX = _media("sionic-ai/flux-3-image-klein", "images_generations", "image")
+SENSENOVA = _media("sionic-ai/sensenova-u1.6", "images_generations", "image")
+TTS = _media("sionic-ai/qwen3-tts-1.7b", "audio_speech", "audio")
+STT = _media("sionic-ai/qwen3-asr-1.7b", "audio_transcriptions", "text")
+H3 = _media("minimax/MiniMax-H3", "videos", "video", video_per_second={"2K": "0.13", "480P": "0.038"})
+UNPRICED = _media("new/paint", "images_generations", "image")
+GIVEN_AWAY = _media("new/gift", "images_generations", "image", discount_percent="100")
+PER_TOKEN = _media("openai/gpt-image-2", "images_generations", "image", prompt="0.000005")
+
+
+@pytest.mark.parametrize("online", [True, False], ids=["catalog", "built-in list"])
+def test_a_model_billed_per_unit_shows_its_price_and_not_free(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, online: bool
+):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")
+    catalog = {"data": [FLUX, SENSENOVA, TTS, STT, H3]}
+    answer = _FakeResponse(200, json_data=catalog) if online else _FakeResponse(503, json_data={})
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: answer)
+    p = mods["providers"]
+    shown = {
+        model["id"]: model.get("price")
+        for provider in (
+            p.OpenGatewayImageGenProvider(),
+            p.OpenGatewayTTSProvider(),
+            p.OpenGatewayTranscriptionProvider(),
+            p.OpenGatewayVideoGenProvider(),
+        )
+        for model in provider.list_models()
+    }
+    assert "free" not in shown.values()
+    assert {model: price for model, price in shown.items() if price} == {
+        FLUX["id"]: "$0.01/image",
+        SENSENOVA["id"]: "$0.03/image",
+        TTS["id"]: "$10/1M chars",
+        STT["id"]: "$0.002/min",
+        H3["id"]: "$0.038–$0.13/s",
+    }
+
+
+def test_free_is_said_only_where_the_catalog_shows_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")
+    catalog = [UNPRICED, GIVEN_AWAY, PER_TOKEN]
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: _FakeResponse(200, json_data={"data": catalog}))
+    models = mods["providers"].OpenGatewayImageGenProvider().list_models()
+    assert {m["id"]: m.get("price") for m in models} == {"new/paint": None, "new/gift": "free", PER_TOKEN["id"]: None}
+
+
+@pytest.mark.parametrize(
+    ("change", "price"),
+    [
+        ({}, None),  # Tokens are all that a chat model is billed by, so 0 is its price.
+        ({"endpoints": ["embeddings"], "modalities": {"output": ["embedding"]}}, None),
+        ({"modalities": None}, None),
+        ({"pricing": None}, None),
+        ({"pricing": {}}, None),
+        ({"pricing": {"prompt": 0, "completion": 0.0}, "endpoints": ["music"]}, ""),
+        ({"modalities": {"output": ["text", "image"]}}, ""),
+        ({"endpoints": ["chat_completions", "images_generations"]}, ""),
+        ({"endpoints": None}, ""),
+    ],
+)
+def test_a_token_price_of_zero_counts_only_where_tokens_are_billed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: dict, price: str | None
+):
+    client = _load_plugin_modules(monkeypatch, tmp_path)["client"]
+    assert client.unit_price({**_media("a/b", "chat_completions", "text"), **change}) == price
+
+
+def test_the_models_tool_does_not_tell_the_agent_that_a_paid_model_costs_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")
+    chat = _media("a/free", "chat_completions", "text")
+    catalog = [FLUX, UNPRICED, H3, GIVEN_AWAY, PER_TOKEN, chat]
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: _FakeResponse(200, json_data={"data": catalog}))
+    pricing = {m["id"]: m["pricing"] for m in json.loads(mods["tools"].handle_models({}))["models"]}
+    assert pricing.pop(FLUX["id"]) == {"per_unit": "$0.01/image"}
+    assert pricing.pop("new/paint") == {"per_unit": "not in the catalog, see https://opengateway.ai/models/new/paint"}
+    assert pricing == {m["id"]: m["pricing"] for m in (H3, GIVEN_AWAY, PER_TOKEN, chat)}
+
+
 def test_generation_cost_retries_a_charge_not_recorded_yet(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     mods = _load_plugin_modules(monkeypatch, tmp_path)
     monkeypatch.setenv("OPENGATEWAY_API_KEY", "og-key")

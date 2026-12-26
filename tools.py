@@ -23,6 +23,7 @@ if __package__:
         post_when_free,
         resolve_endpoint,
         retry_delay_s,
+        unit_price,
     )
 else:
     from client import (
@@ -37,6 +38,7 @@ else:
         post_when_free,
         resolve_endpoint,
         retry_delay_s,
+        unit_price,
     )
 
 DEFAULT_DECISION_TEXT_MODEL = "sionic-ai/decider-4b"
@@ -729,6 +731,11 @@ def handle_models(args: dict[str, Any], **kwargs: Any) -> str:
             continue
         if in_mod and in_mod not in [str(x).lower() for x in (mods.get("input") or [])]:
             continue
+        pricing = item.get("pricing")
+        per_unit = unit_price(item)
+        if per_unit is not None:
+            # Without the zeros, which would tell the agent that a paid model is free.
+            pricing = {"per_unit": per_unit or f"not in the catalog, see https://opengateway.ai/models/{mid}"}
         filtered.append(
             {
                 "id": mid,
@@ -736,7 +743,7 @@ def handle_models(args: dict[str, Any], **kwargs: Any) -> str:
                 "endpoints": eps,
                 "modalities": mods,
                 "context_window": item.get("context_window"),
-                "pricing": item.get("pricing"),
+                "pricing": pricing,
             }
         )
 
