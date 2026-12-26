@@ -2,7 +2,7 @@
   "name": "opengateway",
   "label": "OpenGateway",
   "description": "Reads the OpenGateway balance and prices for the Hermes Desktop model list",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "tab": { "path": "/opengateway", "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"

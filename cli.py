@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 if __package__:
+    from . import prompt_cache
     from .client import (
         DEFAULT_TIMEOUT,
         auth_headers,
@@ -21,6 +22,7 @@ if __package__:
     )
     from .providers import OpenGatewayVideoGenProvider
 else:
+    import prompt_cache
     from client import (
         DEFAULT_TIMEOUT,
         auth_headers,
@@ -72,6 +74,18 @@ def _price_lines() -> list[str]:
     if not lines:
         return ["No chat model is discounted now or due to change its price."]
     return ["OpenGateway prices that change (USD per 1M input/output tokens):", *(f"  {line}" for line in lines)]
+
+
+def _cache_lines(days: int = 30) -> list[str]:
+    """How much of the input came from the prompt cache; without the catalog, no amounts."""
+    try:
+        catalog = fetch_models(scope="key")
+    except Exception:
+        catalog = []
+    try:
+        return prompt_cache.report_lines(catalog, days)
+    except Exception as exc:
+        return [f"The usage records of Hermes could not be read: {type(exc).__name__}"]
 
 
 def _fetch_credits(base_url: str, key: str) -> dict[str, Any]:
@@ -285,6 +299,11 @@ def _cmd_prices(args: Any) -> int:
     return 0
 
 
+def _cmd_cache(args: Any) -> int:
+    print("\n".join(_cache_lines(max(1, int(getattr(args, "days", None) or 30)))))
+    return 0
+
+
 def setup_cli(parser: Any) -> None:
     sub = parser.add_subparsers(dest="og_action")
 
@@ -307,6 +326,10 @@ def setup_cli(parser: Any) -> None:
     p_prices = sub.add_parser("prices", help="Show current discounts, prices and their next change")
     p_prices.set_defaults(func=_cmd_prices)
 
+    p_cache = sub.add_parser("cache", help="Show how much input came from the prompt cache, and what that saved")
+    p_cache.add_argument("--days", type=int, default=30, help="How many days back to count (default: 30)")
+    p_cache.set_defaults(func=_cmd_cache)
+
     p_video = sub.add_parser("video", help="Download the video of a job that was already submitted")
     p_video.add_argument("job_id", help="Job id from the video_generate error message")
     p_video.set_defaults(func=_cmd_video)
@@ -322,16 +345,20 @@ def handle_cli(args: Any) -> int:
         return _cmd_models(args)
     if action == "prices":
         return _cmd_prices(args)
+    if action == "cache":
+        return _cmd_cache(args)
     if action == "video":
         return _cmd_video(args)
     return _cmd_status(args)
 
 
 def handle_slash_command(raw_args: str = "") -> str:
-    """Read-only ``/opengateway`` command: status or prices (refuses secrets passed in chat)."""
+    """Read-only ``/opengateway`` command: status, prices or cache (refuses secrets passed in chat)."""
     text = (raw_args or "").strip()
     if text.lower() == "prices":
         return "\n".join(_price_lines())
+    if text.lower() == "cache":
+        return "\n".join(_cache_lines())
     if text and text.lower() not in ("status", "help"):
         return (
             "Do not paste API keys into chat messages (chat transcripts are saved).\n"

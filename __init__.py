@@ -12,6 +12,7 @@ Probe-safe: no network I/O or background threads run on import or ``register(ctx
 from __future__ import annotations
 
 if __package__:
+    from . import prompt_cache
     from .cli import handle_cli, handle_slash_command, setup_cli
     from .providers import (
         _HAS_IMAGE_GEN,
@@ -38,6 +39,7 @@ if __package__:
     )
     from .web_search import _HAS_WEB_SEARCH, OpenGatewayWebSearchProvider
 else:
+    import prompt_cache
     from cli import handle_cli, handle_slash_command, setup_cli
     from providers import (
         _HAS_IMAGE_GEN,
@@ -103,6 +105,11 @@ def register(ctx) -> None:
                 is_async=False,
             )
 
+    if callable(getattr(ctx, "register_hook", None)) and callable(getattr(ctx, "on_unload", None)):
+        prompt_cache.install()
+        ctx.register_hook("pre_llm_call", prompt_cache.on_turn)
+        ctx.on_unload(prompt_cache.uninstall)
+
     if callable(getattr(ctx, "register_cli_command", None)):
         ctx.register_cli_command(
             "opengateway",
@@ -116,6 +123,6 @@ def register(ctx) -> None:
         ctx.register_command(
             "opengateway",
             handle_slash_command,
-            description="Show OpenGateway balance and active capabilities, or current discounts (read-only)",
-            args_hint="[status|prices]",
+            description="Show OpenGateway balance and active capabilities, current discounts, or prompt-cache savings (read-only)",
+            args_hint="[status|prices|cache]",
         )
