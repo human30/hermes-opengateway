@@ -1,5 +1,5 @@
 name: opengateway
-version: 0.8.0
+version: 0.8.1
 description: "Unified OpenGateway plugin for Hermes Agent: LLM, TTS, STT, image generation/editing, video generation, web search, Decisions API, embeddings, credits, and model catalog"
 author: human30
 provides_model_providers:
@@ -37,4 +37,4 @@ config_schema:
     type: bool
     default: true
     label: Keep prompt caches warm
-    description: "Let Hermes read OpenGateway's prices, so that it shows costs and keeps idle chats cached when that is cheaper. Off leaves Hermes' own behaviour. Takes effect at once."
+    description: "Let Hermes read OpenGateway's prices, so that it shows costs and keeps idle DeepSeek chats cached when that is cheaper. Other models are not kept cached. Off leaves Hermes' own behaviour. Takes effect at once."

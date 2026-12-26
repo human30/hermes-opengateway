@@ -103,7 +103,7 @@ Images are checked by content before upload, so a key or `.env` file is refused 
   - It is the price in OpenGateway's catalog, `GET /v1/models`. Surcharges for long inputs and discounts of your own team are not in it. The cost that Hermes records is always the amount OpenGateway reports for the call.
 - **When these figures are read**: when you open the list, in the background, so the list never waits. Figures read within the last minute are used again, and nothing is read while the list is closed. A figure that can't be read, or is more than ten minutes old, is not shown.
   - Hermes has no entry point for either figure, so the plugin fills them into the Desktop's own copy of the list. In a Hermes where that doesn't work, each model's row gets a label instead: the discount and price of a discounted model, and the balance on all others.
-- **Prompt cache**: a cached DeepSeek token costs a fiftieth of a new one, and Hermes can keep idle chats cached. See [Prompt cache tuning](#prompt-cache-tuning).
+- **Prompt cache**: a cached DeepSeek token costs a fiftieth of a new one, and Hermes can keep idle DeepSeek chats cached. See [Prompt cache tuning](#prompt-cache-tuning).
 - **`/opengateway prices`** (in a terminal, `hermes opengateway prices`): the models that are discounted or about to change price, with the list price, when the price ends, and what comes next.
 - **Percentage beside the provider name** (optional): Hermes can draw only percentages there, such as `80% left`, so it needs something to measure against. One of these is enough; with both, the badge shows the one closer to its end:
   - a daily, weekly or monthly spending limit on the API key, set in the OpenGateway console, or
@@ -123,12 +123,13 @@ When OpenGateway answers that it is too busy to start a request (`429 concurrenc
 
 ## Prompt Cache Tuning
 
-Hermes can keep an idle chat cached by sending its last request again with one token of output, when that is cheaper than losing the cache. On OpenGateway that never happened. This plugin fixes it, for `opengateway` and for a custom provider entry with OpenGateway's address:
+Hermes can keep an idle chat cached by sending its last request again with one token of output, when that is cheaper than losing the cache. On OpenGateway that never happened. This plugin makes it work for DeepSeek models (`deepseek/…`), with `opengateway` and with a custom provider entry that has OpenGateway's address:
 
-- **Prices**: Hermes 1.1.1 fails to read OpenGateway's catalog, so it knows no price and never keeps a cache warm. With the prices it also shows what a chat costs.
-- **Idle compaction**: Hermes summarises a large chat when its keep-alives run out. For DeepSeek on OpenGateway that costs more than reading the chat again, so it is left out. Compaction of a chat that is getting too long works as before.
+- **Prices**: Hermes 1.1.1 fails to read OpenGateway's catalog, so it knows no price and never keeps a cache warm. With the prices it also shows what a chat costs, for every model.
+- **DeepSeek only**: with the prices, Hermes would keep every model with a cache price warm. On a dear model that is money lost whenever you don't come back to the chat, so other models get no keep-alives, also when you change the model in the middle of a chat. Your `fallback_models` are left out of keep-alives, so that no other model answers one.
+- **Idle compaction**: Hermes summarises a large chat when its keep-alives run out. For DeepSeek on OpenGateway that costs more than reading the chat again, so it is left out. Other models have no keep-alives that could run out. Compaction of a chat that is getting too long works as before.
 
-Hermes sends a keep-alive after 25 minutes, up to three per message. OpenGateway documents a cache lifetime of five minutes, but Eco and UltraFast still had every probed prompt after 58 minutes (measured on 2026-12-25), so the plugin leaves that timing alone. If the lifetime ever drops, Hermes stops the keep-alives after repeated misses.
+Hermes sends a keep-alive after 25 minutes, up to three per message. While a tool runs or a long answer is being written they are not counted, but all of them together cost at most what losing the cache once would. OpenGateway documents a cache lifetime of five minutes, but Eco and UltraFast still had every probed prompt after 58 minutes (measured on 2026-12-25), so the plugin leaves that timing alone. If the lifetime ever drops, Hermes stops the keep-alives after repeated misses.
 
 `hermes opengateway cache` (in a chat, `/opengateway cache`) shows the share of cached input per model and what it saved. Add `--days 7` for another period.
 
@@ -137,7 +138,7 @@ What still costs a full read of the chat, because the start of the prompt change
 - Another **thinking level**, unless both are in the same group: `minimal` and `low`; `medium`, `high`, `xhigh` and the default; `none`; `max` (measured on Eco and UltraFast on 2026-12-25).
 - Another model, also between Eco and UltraFast, or another set of tools.
 
-The tuning has no public entry point in Hermes, so the plugin wraps two internal functions. It leaves out any that a Hermes version does not have. To turn it off at once, without a restart:
+The tuning has no public entry point in Hermes, so the plugin wraps four internal functions. It leaves out any that a Hermes version does not have. Without the one that limits keep-alives to DeepSeek it leaves the prices out too, so that no other model is kept warm by accident. To turn it off at once, without a restart:
 
 ```bash
 hermes config set plugins.entries.opengateway.settings.cache_tuning false
