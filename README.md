@@ -1,8 +1,10 @@
+**English** | [한국어](README.ko.md)
+
 # hermes-opengateway
 
 Unified [OpenGateway](https://opengateway.ai) plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-> OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
+> About OpenGateway: https://opengateway.ai/?ref=EY8ZB6QM — this is a referral link. My share is 0%, and the referrer takes 100% with this code.
 
 Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway capabilities — **including automatic LLM endpoint registration** — under a single plugin and provider name (`opengateway`):
 
