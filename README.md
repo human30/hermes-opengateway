@@ -2,6 +2,8 @@
 
 Unified [OpenGateway](https://opengateway.ai) plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
+> OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
+
 Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway capabilities — **including automatic LLM endpoint registration** — under a single plugin and provider name (`opengateway`):
 
 - **LLM Provider** (`llm_provider/`, via `provides_model_providers`) — automatically registers `opengateway` in Hermes' model picker and `hermes status`, listing every model from `GET /v1/models` that has not been retired and that Hermes can chat with (TTS/STT/image/video/decision/embedding-only models are left out). Models that OpenGateway serves only on `/v1/responses`, such as `openai/gpt-6.3-astra`, use the Responses API automatically. Needs Hermes 1.1.0 or later; on older versions everything else still works. See [Chat features](#chat-features) for thinking levels, fallback models, costs and limits.
