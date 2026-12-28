@@ -8,6 +8,7 @@ is billed, so Hermes uses this provider only when the config names it.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
@@ -18,6 +19,7 @@ if __package__:
         allowlist_hint,
         auth_headers,
         extract_error_message,
+        get_cached_models,
         load_section,
         load_top_config,
         model_list,
@@ -29,6 +31,7 @@ else:
         allowlist_hint,
         auth_headers,
         extract_error_message,
+        get_cached_models,
         load_section,
         load_top_config,
         model_list,
@@ -44,7 +47,12 @@ except ImportError:
     WebSearchProvider = object  # type: ignore[assignment,misc]
     _HAS_WEB_SEARCH = False
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_SEARCH_MODEL = "deepseek/deepseek-v4.1-flash-eco"
+# Searches when the default model can't, at $0.010 a search instead of $0.007 (the models' own
+# pages, 2026-12-29). A model or a fallback list from the config is never added to.
+DEFAULT_STAND_IN = "openai/gpt-6-luna"
 DEFAULT_SEARCH_TIMEOUT_S = 90.0
 MAX_RESULTS = 20
 # The Responses reference names the first type. The UltraFast page, the only one that is about
@@ -116,6 +124,36 @@ def _to_results(rows: list[Any], limit: int) -> list[dict[str, Any]]:
     return results
 
 
+def _stand_ins(cfg: dict[str, Any], model: str) -> list[str]:
+    """The models that may search instead of ``model``: the user's own list, or the default one."""
+    if cfg.get("fallbacks") is not None:
+        return model_list(cfg["fallbacks"], exclude=model)
+    if model != DEFAULT_SEARCH_MODEL:
+        return []
+    known = get_cached_models()
+    allowed = not known or any(item.get("id") == DEFAULT_STAND_IN for item in known)
+    return [DEFAULT_STAND_IN] if allowed else []
+
+
+def _tool_refused(response: httpx.Response) -> bool:
+    return response.status_code in (400, 422) and "web_search" in extract_error_message(response)[1]
+
+
+def _blocked(response: httpx.Response, model: str) -> bool:
+    """Whether ``model`` was refused before it started, for a reason that another may not have.
+
+    Asking the next model then costs nothing extra. A mistyped model ID has to stay an error.
+    """
+    if response.status_code >= 500 and response.status_code != 529:
+        return False  # It may have started, and been billed.
+    code = extract_error_message(response)[0]
+    if code == "model_not_found":
+        return model == DEFAULT_SEARCH_MODEL
+    if code in ("model_access_denied", "unsupported_endpoint", "concurrency_limit_exceeded", "overloaded"):
+        return True
+    return _tool_refused(response)
+
+
 class OpenGatewayWebSearchProvider(WebSearchProvider):
     """Web search through a model that OpenGateway lets search the web."""
 
@@ -175,18 +213,19 @@ class OpenGatewayWebSearchProvider(WebSearchProvider):
         except (TypeError, ValueError):
             timeout = DEFAULT_SEARCH_TIMEOUT_S
         body: dict[str, Any] = {
-            "model": model,
             "input": _PROMPT.format(limit=wanted, query=text),
             # Without this the model may answer from memory and make up addresses.
             "tool_choice": "required",
         }
-        fallbacks = model_list(cfg.get("fallbacks"), exclude=model)
-        if fallbacks:
-            body["extra"] = {"fallbacks": fallbacks}
-        tool_types = _TOOL_TYPES[::-1] if model.startswith("deepseek/") else _TOOL_TYPES
+        line = [model, *_stand_ins(cfg, model)]
 
-        try:
-            for tool_type in tool_types:
+        def ask(asked: str, others: list[str]) -> httpx.Response:
+            body["model"] = asked
+            # Once a model was tried, OpenGateway itself goes on to the next one.
+            body.pop("extra", None)
+            if others:
+                body["extra"] = {"fallbacks": others}
+            for tool_type in _TOOL_TYPES[::-1] if asked.startswith("deepseek/") else _TOOL_TYPES:
                 body["tools"] = [{"type": tool_type}]
                 response = post_when_free(
                     f"{base_url}/responses",
@@ -195,8 +234,17 @@ class OpenGatewayWebSearchProvider(WebSearchProvider):
                     timeout=httpx.Timeout(timeout, connect=15.0),
                 )
                 # A refused request runs no search, so asking again costs nothing.
-                if response.status_code not in (400, 422) or "web_search" not in extract_error_message(response)[1]:
+                if not _tool_refused(response):
                     break
+            return response
+
+        try:
+            response = ask(model, line[1:])
+            while response.status_code != 200 and line[1:] and _blocked(response, model):
+                line = line[1:]
+                logger.warning("OpenGateway web search: %s was refused, asking %s", model, line[0])
+                model = line[0]
+                response = ask(model, line[1:])
             if response.status_code != 200:
                 code, message = extract_error_message(response)
                 return _fail(

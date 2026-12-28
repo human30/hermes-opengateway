@@ -21,6 +21,7 @@ import pytest
 from test_opengateway import _FakeResponse, _load_llm_provider, _load_plugin_modules
 
 ECO = "deepseek/deepseek-v4.1-flash-eco"
+LUNA = "openai/gpt-6-luna"
 ULTRAFAST = "deepseek/deepseek-v4.1-flash-ultrafast"
 AUTOROUTE = "deepseek/deepseek-v4.1-flash-autoroute"
 
@@ -398,6 +399,56 @@ def test_web_search_asks_eco_unless_the_config_names_another_model(web):
     ]
 
 
+def test_web_search_moves_on_when_the_default_model_cannot_search(web):
+    def refused(status: int = 400, code: str = "", message: str = "no web_search tool here") -> _FakeResponse:
+        return _FakeResponse(status, json_data={"error": {"code": code, "message": message}})
+
+    def asked() -> list[tuple[str, list[str]]]:
+        found = [(b["model"], b.get("extra", {}).get("fallbacks", [])) for b in web.bodies]
+        web.bodies.clear()
+        return found
+
+    found = _reply('{"results": []}')
+    web.replies = [refused(), refused(), found]
+    assert web.provider.search("cats")["success"] is True
+    assert web.bodies[-1]["tools"] == [{"type": "web_search_preview"}]
+    assert asked() == [(ECO, [LUNA]), (ECO, [LUNA]), (LUNA, [])]
+
+    web.replies = [refused(401, "model_access_denied", "not allowed"), found]
+    assert web.provider.search("cats")["success"] is True
+    assert asked() == [(ECO, [LUNA]), (LUNA, [])]
+
+    # The request itself was refused, or it may have been billed: nobody else is asked.
+    for reply in (refused(400, "content_filter", "blocked"), refused(500, "overloaded", "web_search broke")):
+        web.replies = [reply]
+        assert web.provider.search("cats")["success"] is False
+        assert asked() == [(ECO, [LUNA])]
+
+
+def test_web_search_keeps_to_the_users_own_choice(web, monkeypatch: pytest.MonkeyPatch):
+    def lines(**config: Any) -> list[str]:
+        web.config["web"]["opengateway"] = config
+        web.bodies.clear()
+        web.replies = [_reply('{"results": []}')]
+        assert web.provider.search("cats")["success"] is True
+        (body,) = web.bodies
+        return [body["model"], *body.get("extra", {}).get("fallbacks", [])]
+
+    assert lines() == lines(model=ECO) == [ECO, LUNA]
+    assert lines(fallbacks=[]) == [ECO]
+    assert lines(fallbacks=["a/x"]) == [ECO, "a/x"]
+    assert lines(model="a/x") == ["a/x"]
+
+    web.config["web"]["opengateway"] = {"model": "a/x", "fallbacks": ["a/y"]}
+    missing = _FakeResponse(400, json_data={"error": {"code": "model_not_found", "message": "no such model"}})
+    web.replies = [missing]
+    assert "no such model" in web.provider.search("cats")["error"]
+
+    # A key that may not use the stand-in is not asked with it.
+    monkeypatch.setitem(web.provider.search.__globals__, "get_cached_models", lambda: [{"id": ECO}])
+    assert lines() == [ECO]
+
+
 def test_web_search_is_never_picked_unless_configured(web, monkeypatch: pytest.MonkeyPatch):
     assert web.provider.is_available() is True
     web.config["web"] = {}
@@ -430,7 +481,7 @@ def test_a_busy_gateway_is_retried_but_a_spent_budget_is_not(web):
     assert "spent" in web.provider.search("cats")["error"]
     assert web.naps == []
 
-    web.replies = [_FakeResponse(429, json_data=BUSY) for _ in range(3)]
+    web.replies = [_FakeResponse(429, json_data=BUSY) for _ in range(6)]  # Three for each model.
     assert "too many" in web.provider.search("cats")["error"]
     assert web.replies == []
 
