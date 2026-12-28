@@ -746,9 +746,10 @@ opengateway = OpenGatewayProfile(
     relay_aware_catalog=True,
     default_headers=LazyHeaders({"User-Agent": _user_agent}),
     default_aux_model="deepseek/deepseek-v4.1-flash-eco",
+    # Hermes lists these first and starts its model picker on the first one.
     fallback_models=(
-        "deepseek/deepseek-v4.1-flash-ultrafast",
         "deepseek/deepseek-v4.1-flash-eco",
+        "deepseek/deepseek-v4.1-flash-ultrafast",
         "openai/gpt-5.4-mini",
         "anthropic/claude-sonnet-4-6",
         "google/gemini-3.8-flash",

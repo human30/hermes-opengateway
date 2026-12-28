@@ -13,7 +13,7 @@ Supersedes `human30/hermes-opengateway-tts` by exposing all OpenGateway capabili
 - **STT** (`stt.provider: opengateway`) — `POST /v1/audio/transcriptions` (`sionic-ai/qwen3-asr-1.7b`).
 - **Image Generation & Editing** (`image_gen.provider: opengateway`) — `POST /v1/images/generations` and `POST /v1/images/edits` (supports active Flux, SenseNova, GPT Image, Gemini Image, and MiniMax Image models).
 - **Video Generation** (`video_gen.provider: opengateway`) — `POST /v1/videos` → poll → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`). Renders at 480p, 768p or 2K. A brief API error does not lose a paid video: status checks and the download are retried, and if a job still cannot be fetched the error names it, so `hermes opengateway video <job-id>` can get it later. Redirect downloads strip `Authorization` and enforce SSRF checks.
-- **Web Search** (`web.search_backend: opengateway`) — Hermes' `web_search` tool through `POST /v1/responses`, where a model runs the search. Each search is billed, so it is used only when the config names it.
+- **Web Search** (`web.search_backend: opengateway`) — Hermes' `web_search` tool through `POST /v1/responses`, where a model runs the search (`deepseek/deepseek-v4.1-flash-eco` unless you set another). Each search is billed, so it is used only when the config names it.
 - **Decisions API tool** (`opengateway_decide`) — `POST /v1/decisions` (`sionic-ai/decider-4b` text, `sionic-ai/jev-omni` text/image/video frames).
 - **Embeddings tool** (`opengateway_embed`) — `POST /v1/embeddings` (`sionic-ai/comsat-embed-ko-8b-preview`), supporting direct embeddings, `output_path` saving (write-safety guarded), and `query` + `documents` cosine-similarity ranking.
 - **Account & Catalog tools** — `opengateway_credits` (`GET /v1/credits`), `opengateway_models` (`GET /v1/models`), and `opengateway_generation_cost` (`GET /v1/generation`).
@@ -154,7 +154,7 @@ Existing `tts.provider: opengateway` and `tts.opengateway.*` settings continue t
 
 ```yaml
 # LLM — automatically available as provider "opengateway" once the key is set:
-#   /model opengateway:deepseek/deepseek-v4.1-flash-ultrafast
+#   /model opengateway:deepseek/deepseek-v4.1-flash-eco
 
 tts:
   provider: opengateway
@@ -191,7 +191,9 @@ video_gen:
 web:
   search_backend: opengateway    # optional and billed per search; leaves web_extract as it is
   opengateway:
-    model: openai/gpt-5.4-mini   # any model on /v1/responses that can search the web
+    # The default. Any model on /v1/responses that can search the web works, for example
+    # openai/gpt-5.4-mini, the default before 0.8.3.
+    model: deepseek/deepseek-v4.1-flash-eco
 ```
 
 ## Media prices

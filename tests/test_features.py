@@ -121,6 +121,12 @@ def test_autoroute_is_offered_only_when_the_key_can_use_both_tiers(llm):
     assert llm.profile.live_context_length(AUTOROUTE, api_key="k") == 800
 
 
+def test_eco_is_the_model_that_hermes_offers_first(llm):
+    # Hermes starts its picker on the first of these when no model is chosen yet.
+    assert llm.profile.fallback_models[0] == ECO
+    assert llm.profile.default_aux_model == ECO
+
+
 # --- Chat: request fields ----------------------------------------------------------------
 
 
@@ -369,15 +375,27 @@ def test_web_search_no_results_is_not_an_error(web):
 
 
 def test_web_search_tries_the_other_tool_name_only_when_the_first_is_refused(web):
-    refused = _FakeResponse(400, json_data={"error": {"message": "Unknown tool type web_search_preview"}})
+    refused = _FakeResponse(400, json_data={"error": {"message": "Unknown tool type web_search"}})
     web.replies = [refused, _reply('{"results": []}')]
     assert web.provider.search("cats")["success"] is True
-    assert [b["tools"] for b in web.bodies] == [[{"type": "web_search_preview"}], [{"type": "web_search"}]]
+    assert [b["tools"] for b in web.bodies] == [[{"type": "web_search"}], [{"type": "web_search_preview"}]]
 
     web.bodies.clear()
     web.replies = [_FakeResponse(400, json_data={"error": {"message": "input too long"}})]
     assert "input too long" in web.provider.search("cats")["error"]
     assert len(web.bodies) == 1
+
+
+def test_web_search_asks_eco_unless_the_config_names_another_model(web):
+    web.replies = [_reply('{"results": []}') for _ in range(2)]
+    assert web.provider.search("cats")["success"] is True
+    web.config["web"]["opengateway"] = {"model": "openai/gpt-5.4-mini"}
+    assert web.provider.search("cats")["success"] is True
+    # Each model gets the tool name that OpenGateway's pages use for it.
+    assert [(b["model"], b["tools"][0]["type"]) for b in web.bodies] == [
+        (ECO, "web_search"),
+        ("openai/gpt-5.4-mini", "web_search_preview"),
+    ]
 
 
 def test_web_search_is_never_picked_unless_configured(web, monkeypatch: pytest.MonkeyPatch):
