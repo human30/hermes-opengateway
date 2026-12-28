@@ -13,7 +13,7 @@
 - **STT** (`stt.provider: opengateway`) — `POST /v1/audio/transcriptions` (`sionic-ai/qwen3-asr-1.7b`).
 - **이미지 생성 및 편집** (`image_gen.provider: opengateway`) — `POST /v1/images/generations`와 `POST /v1/images/edits` (활성 Flux, SenseNova, GPT Image, Gemini Image, MiniMax Image 모델 지원).
 - **동영상 생성** (`video_gen.provider: opengateway`) — `POST /v1/videos` → 폴링 → `GET /v1/videos/{id}/content` (`minimax/MiniMax-H3`). 480p, 768p 또는 2K로 렌더링합니다. 일시적인 API 오류로 유료 동영상을 잃지 않습니다: 상태 확인과 다운로드를 재시도하고, 그래도 작업을 가져오지 못하면 오류에 작업 이름이 표시되어 나중에 `hermes opengateway video <job-id>`로 가져올 수 있습니다. 리디렉션 다운로드에서는 `Authorization`을 제거하고 SSRF 검사를 적용합니다.
-- **웹 검색** (`web.search_backend: opengateway`) — Hermes의 `web_search` 도구를 `POST /v1/responses`로 실행하며, 모델이 검색을 수행합니다(따로 정하지 않으면 `deepseek/deepseek-v4.1-flash-eco`). 검색마다 요금이 부과되므로 설정에서 지정한 경우에만 사용합니다.
+- **웹 검색** (`web.search_backend: opengateway`) — Hermes의 `web_search` 도구를 `POST /v1/responses`로 실행하며, 모델이 검색을 수행합니다(따로 정하지 않으면 `deepseek/deepseek-v4.1-flash-eco`, 이 모델이 못 하면 `openai/gpt-6-luna`). 검색마다 요금이 부과되므로 설정에서 지정한 경우에만 사용합니다.
 - **Decisions API 도구** (`opengateway_decide`) — `POST /v1/decisions` (`sionic-ai/decider-4b` 텍스트, `sionic-ai/jev-omni` 텍스트/이미지/동영상 프레임).
 - **임베딩 도구** (`opengateway_embed`) — `POST /v1/embeddings` (`sionic-ai/comsat-embed-ko-8b-preview`), 직접 임베딩, `output_path` 저장(쓰기 안전 가드 적용), `query` + `documents` 코사인 유사도 순위 매기기를 지원합니다.
 - **계정 및 카탈로그 도구** — `opengateway_credits` (`GET /v1/credits`), `opengateway_models` (`GET /v1/models`), `opengateway_generation_cost` (`GET /v1/generation`).
@@ -194,6 +194,10 @@ web:
     # The default. Any model on /v1/responses that can search the web works, for example
     # openai/gpt-5.4-mini, the default before 0.8.3.
     model: deepseek/deepseek-v4.1-flash-eco
+    # Who searches when that model is blocked or can't search. Up to two. Without this line,
+    # openai/gpt-6-luna stands in for the default model ($0.010 a search instead of $0.007 on
+    # 2026-12-29) and nobody for another one. An empty list switches it off.
+    # fallbacks: [openai/gpt-6-luna]
 ```
 
 ## 미디어 가격
