@@ -62,7 +62,7 @@ export default {
   id: 'opengateway',
   name: 'OpenGateway balance and prices',
   description: 'Shows your OpenGateway balance and the current model prices in the model list',
-  version: '0.8.2',
+  version: '0.8.3',
 
   register(ctx) {
     let owner = null

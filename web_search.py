@@ -44,10 +44,11 @@ except ImportError:
     WebSearchProvider = object  # type: ignore[assignment,misc]
     _HAS_WEB_SEARCH = False
 
-DEFAULT_SEARCH_MODEL = "openai/gpt-5.4-mini"
+DEFAULT_SEARCH_MODEL = "deepseek/deepseek-v4.1-flash-eco"
 DEFAULT_SEARCH_TIMEOUT_S = 90.0
 MAX_RESULTS = 20
-# The Responses reference names the first type and the UltraFast page the second.
+# The Responses reference names the first type. The UltraFast page, the only one that is about
+# searching with DeepSeek models, names the second, so those models are asked with it first.
 _TOOL_TYPES = ("web_search_preview", "web_search")
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -182,9 +183,10 @@ class OpenGatewayWebSearchProvider(WebSearchProvider):
         fallbacks = model_list(cfg.get("fallbacks"), exclude=model)
         if fallbacks:
             body["extra"] = {"fallbacks": fallbacks}
+        tool_types = _TOOL_TYPES[::-1] if model.startswith("deepseek/") else _TOOL_TYPES
 
         try:
-            for tool_type in _TOOL_TYPES:
+            for tool_type in tool_types:
                 body["tools"] = [{"type": tool_type}]
                 response = post_when_free(
                     f"{base_url}/responses",
