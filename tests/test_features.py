@@ -169,7 +169,9 @@ def test_fallbacks_that_do_not_serve_the_same_endpoint_are_left_out(llm):
         (ULTRAFAST, {"enabled": True, "effort": "turbo"}, None),
         ("openai/gpt-4o", {"enabled": True, "effort": "high"}, None),
         ("moonshotai/kimi-k3-ultrafast", {"enabled": True, "effort": "xhigh"}, "high"),
-        ("moonshotai/kimi-k3-ultrafast", {"enabled": True, "effort": "minimal"}, "low"),
+        ("moonshotai/kimi-k3-ultrafast", {"enabled": True, "effort": "medium"}, "low"),
+        # Nothing weaker to take: a stronger level than the user chose is never sent.
+        ("moonshotai/kimi-k3-ultrafast", {"enabled": True, "effort": "minimal"}, None),
         ("moonshotai/kimi-k3-ultrafast", {"enabled": False}, None),
     ],
 )
@@ -181,7 +183,9 @@ def test_the_chosen_thinking_level_reaches_the_request(llm, model, reasoning, se
         ]
     }
     llm.profile.fetch_models(api_key="k")
-    body, top_level = llm.profile.build_api_kwargs_extras(reasoning_config=reasoning, model=model, base_url="x")
+    body, top_level = llm.profile.build_api_kwargs_extras(
+        reasoning_config=reasoning, model=model, base_url=llm.mod.DEFAULT_BASE_URL
+    )
     assert body == {}
     assert top_level == ({"reasoning_effort": sent} if sent else {})
     assert llm.profile.supported_reasoning_efforts("moonshotai/kimi-k3-ultrafast") == ("max", "high", "low")

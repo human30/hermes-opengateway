@@ -31,7 +31,7 @@ hermes plugins install human30/hermes-opengateway --enable
 
 Enter your `OPENGATEWAY_API_KEY` once using any of these supported surfaces:
 
-1. **CLI login (recommended — verifies against `/v1/credits` and `/v1/models`)**:
+1. **CLI login (recommended — verifies the key against `/v1/credits`, then lists its models from `/v1/models`; if only the list fails, the key is saved with a warning)**:
    ```bash
    hermes opengateway login
    # or non-interactive:
@@ -81,7 +81,7 @@ Images are checked by content before upload, so a key or `.env` file is refused 
 
 ## Chat Features
 
-- **Thinking level**: the level you choose in Hermes (`/reasoning high`, or off) is sent as `reasoning_effort`. Without a choice the model keeps its own default. When the catalog lists the levels a model takes, the nearest weaker one is used. If a model refuses a level, Hermes leaves it out and tries again.
+- **Thinking level**: the level you choose in Hermes (`/reasoning high`, or off) is sent as `reasoning_effort`. Without a choice the model keeps its own default. When the catalog lists the levels a model takes, the nearest weaker one is used. If there is none, no level is sent and the model keeps its own default; a stronger level than you chose is never requested. If a model refuses a level, Hermes leaves it out and tries again.
 - **Fallback models**: name up to two models that OpenGateway tries, in order, when the chosen model fails before it starts to answer. An answer from a fallback model is billed at that model's price. This works for models on Chat Completions; Hermes has no way to add it to models that are served only on the Responses API.
 
   ```yaml

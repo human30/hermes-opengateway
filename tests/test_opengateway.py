@@ -232,6 +232,14 @@ class _FakeContext:
         self.tools = {}
         self.cli_commands = {}
         self.commands = {}
+        self.hooks = {}
+        self.unload = []
+
+    def register_hook(self, name, callback):
+        self.hooks.setdefault(name, []).append(callback)
+
+    def on_unload(self, callback):
+        self.unload.append(callback)
 
     def register_tts_provider(self, p):
         self.tts.append(p)
@@ -304,6 +312,51 @@ def test_register_probe_safe_no_io(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
         assert tool["toolset"] == "opengateway"
         assert tool["requires_env"] == []
         assert tool["is_async"] is False
+
+
+def _fake_warmer(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """A Hermes module that the prompt-cache tuning wraps."""
+    warmer = types.ModuleType("agent.prompt_cache_lifecycle.warmer")
+    warmer.learned_window = lambda agent, *args: ("window", None)
+    monkeypatch.setitem(sys.modules, warmer.__name__, warmer)
+    return warmer
+
+
+def test_the_hook_tunes_the_cache_and_unloading_removes_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    ctx = _FakeContext()
+    mods["__init__"].register(ctx)
+    assert list(ctx.hooks) == ["pre_llm_call"]
+    assert len(ctx.hooks["pre_llm_call"]) == len(ctx.unload) == 1
+
+    # Hermes loads the module after the plugin, so the first turn has to wrap it.
+    warmer = _fake_warmer(monkeypatch)
+    original = warmer.learned_window
+    try:
+        ctx.hooks["pre_llm_call"][0](session_id="s", model="a/b")
+        wrapped = warmer.learned_window
+        assert wrapped is not original
+        assert wrapped(types.SimpleNamespace(provider="other", base_url="", model="a/b")) == ("window", None)
+        ctx.hooks["pre_llm_call"][0]()
+        assert warmer.learned_window is wrapped
+    finally:
+        ctx.unload[0]()
+    assert warmer.learned_window is original
+
+
+@pytest.mark.parametrize("missing", ["register_hook", "on_unload"])
+def test_without_hooks_the_rest_registers_and_hermes_stays_untouched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
+):
+    mods = _load_plugin_modules(monkeypatch, tmp_path)
+    warmer = _fake_warmer(monkeypatch)
+    original = warmer.learned_window
+    ctx = _FakeContext()
+    setattr(ctx, missing, None)
+    mods["__init__"].register(ctx)
+    assert warmer.learned_window is original
+    assert ctx.hooks == {} and ctx.unload == []
+    assert len(ctx.tools) == 5 and "opengateway" in ctx.cli_commands and "opengateway" in ctx.commands
 
 
 def test_endpoint_resolution_priority_and_base_normalization(

@@ -31,7 +31,7 @@ hermes plugins install human30/hermes-opengateway --enable
 
 지원되는 표면 중 하나로 `OPENGATEWAY_API_KEY`를 한 번 입력하세요:
 
-1. **CLI 로그인 (권장 — `/v1/credits`와 `/v1/models`로 검증)**:
+1. **CLI 로그인 (권장 — `/v1/credits`로 키를 검증한 뒤 `/v1/models`에서 모델을 조회하며, 모델 조회만 실패하면 경고를 표시하고 키를 저장)**:
    ```bash
    hermes opengateway login
    # or non-interactive:
@@ -81,7 +81,7 @@ hermes opengateway video <job-id>   # download the video of a job that was alrea
 
 ## 채팅 기능
 
-- **사고 수준**: Hermes에서 선택한 수준(`/reasoning high`, 또는 끄기)은 `reasoning_effort`로 전송됩니다. 선택하지 않으면 모델의 기본값을 유지합니다. 카탈로그에 모델이 받는 수준이 나열되어 있으면 가장 가까운 약한 수준을 사용합니다. 모델이 수준을 거부하면 Hermes가 이를 빼고 다시 시도합니다.
+- **사고 수준**: Hermes에서 선택한 수준(`/reasoning high`, 또는 끄기)은 `reasoning_effort`로 전송됩니다. 선택하지 않으면 모델의 기본값을 유지합니다. 카탈로그에 모델이 받는 수준이 나열되어 있으면 가장 가까운 약한 수준을 사용합니다. 더 약한 수준이 없으면 수준을 보내지 않고 모델의 기본값을 유지하며, 선택한 것보다 강한 수준은 결코 요청하지 않습니다. 모델이 수준을 거부하면 Hermes가 이를 빼고 다시 시도합니다.
 - **폴백 모델**: 선택한 모델이 답변을 시작하기 전에 실패했을 때 OpenGateway가 순서대로 시도할 모델을 최대 두 개까지 지정하세요. 폴백 모델의 답변은 그 모델의 가격으로 청구됩니다. 이는 Chat Completions 모델에서 동작합니다; Responses API에서만 제공되는 모델에는 Hermes가 이를 추가할 방법이 없습니다.
 
   ```yaml

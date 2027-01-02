@@ -14,6 +14,7 @@ if __package__:
     from .client import (
         DEFAULT_TIMEOUT,
         auth_headers,
+        catalog_items,
         extract_error_message,
         fetch_models,
         normalize_base_url,
@@ -26,6 +27,7 @@ else:
     from client import (
         DEFAULT_TIMEOUT,
         auth_headers,
+        catalog_items,
         extract_error_message,
         fetch_models,
         normalize_base_url,
@@ -34,8 +36,11 @@ else:
     )
     from providers import OpenGatewayVideoGenProvider
 
+# Not an endpoint: a chat model is served on Chat Completions, on Responses, or on both.
+_CHAT = "chat"
+_CHAT_ENDPOINTS = frozenset({"chat_completions", "responses"})
 _ENDPOINT_LABELS = (
-    ("chat_completions", "LLM chat"),
+    (_CHAT, "LLM chat"),
     ("audio_speech", "TTS"),
     ("audio_transcriptions", "STT"),
     ("images_generations", "Image gen"),
@@ -100,13 +105,24 @@ def _fetch_credits(base_url: str, key: str) -> dict[str, Any]:
     return data
 
 
+def _outputs_text(item: dict[str, Any]) -> bool:
+    """False only when the catalog lists a model's outputs and text is not one of them."""
+    modalities = item.get("modalities")
+    outputs = modalities.get("output") if isinstance(modalities, dict) else None
+    return not (isinstance(outputs, list) and outputs) or "text" in outputs
+
+
 def _count_active_endpoints(models: list[dict[str, Any]]) -> Counter[str]:
+    """Models per endpoint, and under ``_CHAT`` those Hermes can chat with, each counted once."""
     counts: Counter[str] = Counter()
     for item in models:
         if str(item.get("status") or "").lower() == "retired":
             continue
-        for ep in item.get("endpoints") or []:
-            counts[str(ep)] += 1
+        endpoints = item.get("endpoints")
+        served = {str(ep) for ep in endpoints} if isinstance(endpoints, list) else set()
+        counts.update(served)
+        if served & _CHAT_ENDPOINTS and _outputs_text(item):
+            counts[_CHAT] += 1
     return counts
 
 
@@ -207,12 +223,16 @@ def _cmd_login(args: Any) -> int:
                 headers=auth_headers(raw_key),
                 timeout=DEFAULT_TIMEOUT,
             )
-            if resp.status_code == 200:
-                payload = resp.json()
-                raw_items = payload.get("data", []) if isinstance(payload, dict) else []
-                models = [m for m in raw_items if isinstance(m, dict) and m.get("id")]
-        except Exception:
-            models = None
+            if resp.status_code != 200:
+                code, msg = extract_error_message(resp)
+                raise RuntimeError(f"HTTP {resp.status_code}{f' ({code})' if code else ''}: {msg}")
+            models = catalog_items(resp.json())
+        except Exception as exc:
+            # /credits accepted the key, so it is saved all the same.
+            print(
+                f"Warning: the key works, but its models could not be read from {target_base}/models: {exc}",
+                file=sys.stderr,
+            )
 
     try:
         save_api_key(raw_key, base_url=raw_base if raw_base else None)

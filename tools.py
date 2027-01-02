@@ -471,17 +471,46 @@ def _call_embeddings(
         batch_vectors, batch_usage = _call_embeddings_batch(
             base_url, key, model=model, texts=batch, input_type=input_type, dimensions=dimensions
         )
-        if len(batch_vectors) != len(batch):
-            raise RuntimeError(
-                f"OpenGateway /embeddings returned {len(batch_vectors)} vectors for {len(batch)} inputs"
-            )
         vectors.extend(batch_vectors)
+        if any(len(vector) != len(vectors[0]) for vector in batch_vectors):
+            raise RuntimeError("OpenGateway /embeddings returned vectors of different dimensions")
         for name, value in batch_usage.items():
             if isinstance(value, (int, float)) and isinstance(usage.get(name, 0), (int, float)):
                 usage[name] = usage.get(name, 0) + value
             else:
                 usage.setdefault(name, value)
     return vectors, usage
+
+
+def _checked_vector(raw: Any, index: int) -> list[float]:
+    """``raw`` as a non-empty list of finite numbers; raises ``RuntimeError`` when it is anything else."""
+    if not isinstance(raw, list) or not raw:
+        raise RuntimeError(f"OpenGateway /embeddings returned no vector for input {index}")
+    try:
+        vector = [float(value) if type(value) in (int, float) else math.nan for value in raw]
+    except OverflowError:
+        vector = [math.nan]
+    if not all(map(math.isfinite, vector)):
+        raise RuntimeError(f"OpenGateway /embeddings returned a vector with invalid numbers for input {index}")
+    return vector
+
+
+def _checked_vectors(payload: Any, count: int) -> list[list[float]]:
+    """The reply's vectors in input order; raises unless each of ``count`` inputs has exactly one."""
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError("OpenGateway /embeddings returned an unexpected response shape")
+    if len(items) != count:
+        raise RuntimeError(f"OpenGateway /embeddings returned {len(items)} vectors for {count} inputs")
+    vectors: dict[int, list[float]] = {}
+    for item in items:
+        index = item.get("index") if isinstance(item, dict) else None
+        if type(index) is not int or not 0 <= index < count or index in vectors:
+            raise RuntimeError(
+                f"OpenGateway /embeddings returned a missing, repeated or unknown index for {count} inputs"
+            )
+        vectors[index] = _checked_vector(item.get("embedding"), index)
+    return [vectors[index] for index in range(count)]
 
 
 def _call_embeddings_batch(
@@ -513,8 +542,7 @@ def _call_embeddings_batch(
             f"{f' ({code})' if code else ''}: {allowlist_hint(model, code, msg)}"
         )
     payload = response.json()
-    items = sorted(payload.get("data") or [], key=lambda x: int(x.get("index", 0)))
-    vectors = [[float(v) for v in item["embedding"]] for item in items]
+    vectors = _checked_vectors(payload, len(texts))
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     return vectors, usage
 
@@ -576,6 +604,10 @@ def handle_embed(args: dict[str, Any], **kwargs: Any) -> str:
                 base_url, key, model=model, texts=docs, input_type="document", dimensions=dimensions
             )
             q_vec = q_vecs[0]
+            if len(q_vec) != len(d_vecs[0]):
+                raise RuntimeError(
+                    f"the query has {len(q_vec)} dimensions but the documents have {len(d_vecs[0])}"
+                )
             rankings = []
             for idx, (doc, d_vec) in enumerate(zip(docs, d_vecs)):
                 rankings.append(
