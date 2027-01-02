@@ -458,7 +458,15 @@ class OpenGatewayTranscriptionProvider(TranscriptionProvider):
                     "error": f"OpenGateway STT HTTP {response.status_code}: {allowlist_hint(chosen_model, code, msg)}",
                 }
             payload = response.json()
-            transcript = str(payload.get("text") or "") if isinstance(payload, dict) else ""
+            transcript = payload.get("text") if isinstance(payload, dict) else None
+            # Silence is an empty text. Anything but a text is a failure, not silence.
+            if not isinstance(transcript, str):
+                return {
+                    "success": False,
+                    "transcript": "",
+                    "provider": PROVIDER_NAME,
+                    "error": "OpenGateway STT returned an unexpected response shape: no 'text' string",
+                }
             return {
                 "success": True,
                 "transcript": transcript,
@@ -502,16 +510,20 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
         return models_for_endpoint("images_generations", _FALLBACK_IMAGE_MODELS)
 
     def default_model(self) -> Optional[str]:
+        """The configured model, for a call that names none.
+
+        ``image_gen.model`` is where Hermes stores the model picked in ``hermes tools``, so it
+        wins over ``image_gen.opengateway.model``.
+        """
         env_model = get_secret_value("OPENGATEWAY_IMAGE_MODEL")
         if env_model:
             return env_model
-        cfg = load_section("image_gen")
-        cfg_model = str(cfg.get("model") or "").strip()
-        if cfg_model:
-            return cfg_model
         top_model = str(load_top_config("image_gen").get("model") or "").strip()
         if top_model:
             return top_model
+        cfg_model = str(load_section("image_gen").get("model") or "").strip()
+        if cfg_model:
+            return cfg_model
         # Never block on cold network I/O during default_model() resolution.
         cached = get_cached_models(scope="key")
         if cached:
@@ -528,6 +540,7 @@ class OpenGatewayImageGenProvider(ImageGenProvider):
         return DEFAULT_IMAGE_MODEL
 
     def _resolve_model(self, requested: Optional[str]) -> str:
+        """The model the call names, before any configured default."""
         explicit = str(requested or "").strip()
         if explicit:
             return explicit

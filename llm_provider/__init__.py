@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 from providers import register_provider
@@ -35,8 +35,8 @@ PRICES_TTL_S = 45.0
 
 # Models that OpenGateway serves on /v1/responses only (catalog of 2026-12-25). Hermes
 # asks for a model's wire without network access, so a saved model must be known from
-# its ID; the live catalog adds to and corrects this set whenever it is fetched.
-_responses_only: set[str] = {
+# its ID; the account's live catalog overrules this set for every model it lists.
+_RESPONSES_ONLY = frozenset({
     "openai/gpt-5.6",
     "openai/gpt-5.6-sol",
     "openai/gpt-5.6-terra",
@@ -47,12 +47,27 @@ _responses_only: set[str] = {
     "openai/gpt-6.2-astra",
     "openai/gpt-6.2-sol",
     "openai/gpt-6.3-astra",
-}
-_catalog_seen: set[str] = set()
-# Learned from the live catalog: the endpoints, context window and thinking levels of each model.
-_endpoints: dict[str, frozenset[str]] = {}
-_context_windows: dict[str, int] = {}
-_efforts: dict[str, tuple[str, ...]] = {}
+})
+
+
+class _Catalog(NamedTuple):
+    """What one reading of an account's catalog says about its models. Never changed, only replaced."""
+
+    seen: frozenset[str] = frozenset()
+    responses_only: frozenset[str] = frozenset()
+    endpoints: dict[str, frozenset[str]] = {}
+    context_windows: dict[str, int] = {}
+    efforts: dict[str, tuple[str, ...]] = {}
+
+    def serves_only_responses(self, model: str) -> bool:
+        return model in (self.responses_only if model in self.seen else _RESPONSES_ONLY)
+
+
+_NO_CATALOG = _Catalog()
+# Each account's last catalog and when a model missing from it may be looked up again, by a hash
+# of its key and address. Accounts can differ in models, endpoints and limits, so none sees another's.
+_catalogs: dict[str, _Catalog] = {}
+_next_lookups: dict[str, float] = {}
 # When and what each account's balance was last read as, by a hash of its key and address.
 _balances: dict[str, tuple[float, str | None]] = {}
 # When each account's catalog was last read and the prices in it, by the same kind of hash.
@@ -162,34 +177,52 @@ def _is_responses_only(item: dict[str, Any]) -> bool:
     )
 
 
-def _learn_catalog(items: list[Any]) -> None:
-    """Remember what the catalog says about each model's API, context window and thinking levels."""
+def _catalog_items(payload: Any) -> list[dict[str, Any]] | None:
+    """The models in a ``/v1/models`` reply, or None when it is not a catalog.
+
+    A catalog is a list of models or an object with that list as ``data``, and it can be empty.
+    ``catalog_items`` in the plugin's ``client.py`` accepts the same replies. Hermes loads this
+    provider on its own, so it can't share that function.
+    """
+    raw = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        return None
+    items = [
+        item
+        for item in raw
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+    ]
+    return items if items or not raw else None
+
+
+def _read_catalog(items: list[dict[str, Any]]) -> _Catalog:
+    """What the catalog says about each model's API, context window and thinking levels."""
+    seen: set[str] = set()
+    responses_only: set[str] = set()
+    endpoints: dict[str, frozenset[str]] = {}
+    context_windows: dict[str, int] = {}
+    efforts: dict[str, tuple[str, ...]] = {}
     for item in items:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        model_id = str(item["id"])
-        _catalog_seen.add(model_id)
+        model_id = item["id"]
+        seen.add(model_id)
         if _is_responses_only(item):
-            _responses_only.add(model_id)
-        else:
-            _responses_only.discard(model_id)
-        endpoints = item.get("endpoints")
-        if isinstance(endpoints, list):
-            _endpoints[model_id] = frozenset(str(e) for e in endpoints)
+            responses_only.add(model_id)
+        served = item.get("endpoints")
+        if isinstance(served, list):
+            endpoints[model_id] = frozenset(str(e) for e in served)
         window = item.get("context_window")
         if type(window) is int and window > 0:
-            _context_windows[model_id] = window
+            context_windows[model_id] = window
         reasoning = item.get("reasoning")
-        efforts = reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
-        if isinstance(efforts, list) and efforts:
-            _efforts[model_id] = tuple(str(e).strip().lower() for e in efforts)
-        else:
-            _efforts.pop(model_id, None)
-    if all(tier in _catalog_seen for tier in AUTOROUTE_TIERS):
-        _catalog_seen.add(AUTOROUTE_MODEL)
-        windows = [_context_windows[tier] for tier in AUTOROUTE_TIERS if tier in _context_windows]
+        levels = reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
+        if isinstance(levels, list) and levels:
+            efforts[model_id] = tuple(str(e).strip().lower() for e in levels)
+    if all(tier in seen for tier in AUTOROUTE_TIERS):
+        seen.add(AUTOROUTE_MODEL)
+        windows = [context_windows[tier] for tier in AUTOROUTE_TIERS if tier in context_windows]
         if windows:
-            _context_windows[AUTOROUTE_MODEL] = min(windows)
+            context_windows[AUTOROUTE_MODEL] = min(windows)
+    return _Catalog(frozenset(seen), frozenset(responses_only), endpoints, context_windows, efforts)
 
 
 def _llm_ids(items: list[Any]) -> list[str]:
@@ -208,23 +241,26 @@ def _plugin_settings() -> dict[str, Any]:
     return node if isinstance(node, dict) else {}
 
 
-def _fallback_models(model: str) -> list[str]:
+def _fallback_models(model: str, catalog: _Catalog) -> list[str]:
     """The configured ``fallback_models`` that can stand in for ``model``, at most two."""
     raw = _plugin_settings().get("fallback_models")
     names = raw.split(",") if isinstance(raw, str) else raw if isinstance(raw, list) else []
-    wire = "responses" if model in _responses_only else "chat_completions"
+    wire = "responses" if catalog.serves_only_responses(model) else "chat_completions"
     picked: list[str] = []
     for name in (str(n).strip() for n in names):
         if not name or name == model or name in picked:
             continue
-        served = _endpoints.get(name)
-        if wire not in served if served is not None else wire != "responses" and name in _responses_only:
+        served = catalog.endpoints.get(name)
+        if served is None:
+            if wire != "responses" and catalog.serves_only_responses(name):
+                continue
+        elif wire not in served:
             continue
         picked.append(name)
     return picked[:MAX_FALLBACK_MODELS]
 
 
-def _wire_effort(model: str, reasoning_config: Any) -> str:
+def _wire_effort(model: str, reasoning_config: Any, catalog: _Catalog) -> str:
     """The ``reasoning_effort`` for the thinking level the user chose, or ``""`` to send none."""
     if not isinstance(reasoning_config, dict) or model.startswith(_NO_EFFORT_PREFIXES):
         return ""
@@ -232,15 +268,15 @@ def _wire_effort(model: str, reasoning_config: Any) -> str:
     effort = "none" if off else str(reasoning_config.get("effort") or "").strip().lower()
     if effort not in EFFORT_LEVELS:
         return ""
-    levels = _efforts.get(model)
+    levels = catalog.efforts.get(model)
     if not levels or effort in levels:
         return effort
     if effort == "none":
         return ""
-    # Take the nearest weaker level, so that a level the model lacks never costs more.
-    known = [level for level in EFFORT_LEVELS if level in levels and level != "none"]
-    weaker = [level for level in known if EFFORT_LEVELS.index(level) < EFFORT_LEVELS.index(effort)]
-    return weaker[-1] if weaker else known[0] if known else ""
+    # Take the nearest weaker level. Without one send none: a stronger level than the user chose
+    # is never asked for.
+    weaker = EFFORT_LEVELS[1 : EFFORT_LEVELS.index(effort)]
+    return next((level for level in reversed(weaker) if level in levels), "")
 
 
 def _money(value: Any) -> str:
@@ -472,8 +508,6 @@ def _user_agent() -> str:
 class OpenGatewayProfile(ProviderProfile):
     """OpenAI-compatible multi-model OpenGateway LLM profile."""
 
-    _next_catalog_lookup = 0.0
-
     def api_mode_for_model(self, model: str, *, api_key: str | None = None) -> str | None:
         """Send Responses-only models over ``/v1/responses``; None keeps Hermes' own choice.
 
@@ -481,44 +515,59 @@ class OpenGatewayProfile(ProviderProfile):
         That covers models released after the list above was written.
         """
         model_id = (model or "").strip()
-        if model_id in _responses_only:
-            return "codex_responses"
-        if api_key and model_id:
-            self._look_up(model_id, api_key=api_key)
-            if model_id in _responses_only:
-                return "codex_responses"
-        return None
+        if not model_id:
+            return None
+        catalog = self._catalog(api_key=api_key)
+        if api_key and not catalog.serves_only_responses(model_id):
+            catalog = self._look_up(model_id, api_key=api_key)
+        return "codex_responses" if catalog.serves_only_responses(model_id) else None
 
-    def _look_up(self, model_id: str, *, api_key: str, base_url: str | None = None) -> None:
-        """Fetch the catalog when ``model_id`` is not known from it, once per five minutes."""
+    def _endpoint(self, api_key: Any = None, base_url: Any = None) -> tuple[str, str]:
+        """The address and key of a call: the caller's, or this profile's where it names none."""
+        token = api_key.strip() if isinstance(api_key, str) else ""
+        if not token:
+            resolved = self.resolve_api_key_secret()
+            token = resolved[0] if resolved else ""
+        return self._effective_base_url(base_url if isinstance(base_url, str) else None), token
+
+    def _catalog(self, *, api_key: Any = None, base_url: Any = None) -> _Catalog:
+        """What is known of the account's catalog, without network access."""
+        return _catalogs.get(_account(*self._endpoint(api_key, base_url)), _NO_CATALOG)
+
+    def _look_up(self, model_id: str, *, api_key: str, base_url: str | None = None) -> _Catalog:
+        """The account's catalog, fetched when it lacks ``model_id``, once per five minutes."""
+        url, token = self._endpoint(api_key, base_url)
+        account = _account(url, token)
         now = time.monotonic()
-        if not model_id or model_id in _catalog_seen or now < self._next_catalog_lookup:
-            return
-        self._next_catalog_lookup = now + CATALOG_LOOKUP_TTL_S
-        self.fetch_models(api_key=api_key, base_url=base_url, timeout=CATALOG_LOOKUP_TIMEOUT_S)
+        known = _catalogs.get(account, _NO_CATALOG)
+        if model_id and model_id not in known.seen and now >= _next_lookups.get(account, -math.inf):
+            _next_lookups[account] = now + CATALOG_LOOKUP_TTL_S
+            self.fetch_models(api_key=token, base_url=url, timeout=CATALOG_LOOKUP_TIMEOUT_S)
+        return _catalogs.get(account, _NO_CATALOG)
 
     def live_context_length(self, model: str, *, api_key: str = "", base_url: str = "") -> int | None:
         """The context window in OpenGateway's catalog; None leaves Hermes' own estimate."""
         model_id = (model or "").strip()
-        self._look_up(model_id, api_key=api_key, base_url=base_url or None)
-        return _context_windows.get(model_id)
+        return self._look_up(model_id, api_key=api_key, base_url=base_url).context_windows.get(model_id)
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
         """Thinking levels the catalog lists for ``model``; None when it lists none."""
-        return _efforts.get((model or "").strip())
+        return self._catalog().efforts.get((model or "").strip())
 
     def build_api_kwargs_extras(
         self, *, reasoning_config: dict | None = None, model: str | None = None, **context: Any
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Send the thinking level the user chose; without a choice the model's default stays."""
-        effort = _wire_effort((model or "").strip(), reasoning_config)
+        catalog = self._catalog(api_key=context.get("api_key"), base_url=context.get("base_url"))
+        effort = _wire_effort((model or "").strip(), reasoning_config, catalog)
         return {}, {"reasoning_effort": effort} if effort else {}
 
     def build_extra_body(
         self, *, session_id: str | None = None, model: str | None = None, **context: Any
     ) -> dict[str, Any]:
         """Name the configured fallback models, which OpenGateway tries when ``model`` fails."""
-        fallbacks = _fallback_models((model or "").strip())
+        catalog = self._catalog(api_key=context.get("api_key"), base_url=context.get("base_url"))
+        fallbacks = _fallback_models((model or "").strip(), catalog)
         return {"extra": {"fallbacks": fallbacks}} if fallbacks else {}
 
     def get_usage_cost(self, model: str, usage: Any) -> Any | None:
@@ -712,19 +761,15 @@ class OpenGatewayProfile(ProviderProfile):
     ) -> list[str] | None:
         if not self.supports_model_listing:
             return None
-        token = (api_key or "").strip()
-        if not token:
-            resolved = self.resolve_api_key_secret()
-            if resolved:
-                token = resolved[0]
-        url = f"{self._effective_base_url(base_url)}/models"
+        base, token = self._endpoint(api_key, base_url)
+        url = f"{base}/models"
         asked_at = time.monotonic()
         try:
-            data = self._get_json(url, token, timeout=timeout)
-            items = data if isinstance(data, list) else data.get("data", [])
-            if not isinstance(items, list):
+            items = _catalog_items(self._get_json(url, token, timeout=timeout))
+            if items is None:
+                logger.debug("fetch_models(opengateway): the reply is not a model catalog")
                 return None
-            _learn_catalog(items)
+            _catalogs[_account(base, token)] = _read_catalog(items)
             _prices[_account(url, token)] = (asked_at, _catalog_prices(items))
             return _llm_ids(items)
         except Exception as exc:

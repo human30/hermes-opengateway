@@ -570,6 +570,7 @@ def test_responses_only_models_are_listed_and_routed(monkeypatch: pytest.MonkeyP
             {"id": "a/image", "status": "active", "endpoints": ["images_generations"]},
         ],
     )
+    monkeypatch.setenv("OPENGATEWAY_API_KEY", "k")
     wire = mod.opengateway.api_mode_for_model
     # Known without any lookup, so a saved model works on a cold start.
     assert wire("openai/gpt-6.3-astra") == "codex_responses"

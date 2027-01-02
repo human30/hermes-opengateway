@@ -362,7 +362,7 @@ def fetch_models(
     ``scope="key"`` sends Bearer auth when a key is configured (so OpenGateway
     returns that key's allowlisted models) and keys the cache by a SHA-256
     fingerprint of the API key. ``scope="public"`` fetches the full public
-    catalog without auth.
+    catalog without auth. A reply that is not a catalog raises and leaves the cache as it was.
     """
     if scope not in ("key", "public"):
         raise ValueError(f"Unsupported scope: {scope!r} (expected 'key' or 'public')")
@@ -382,14 +382,30 @@ def fetch_models(
         code, msg = extract_error_message(response)
         suffix = f" ({code})" if code else ""
         raise RuntimeError(f"OpenGateway /models HTTP {response.status_code}{suffix}: {msg}")
-    payload = response.json()
-    raw_items = payload.get("data", []) if isinstance(payload, dict) else []
-    models = [item for item in raw_items if isinstance(item, dict) and item.get("id")]
+    models = catalog_items(response.json())
 
     with _catalog_lock:
         _catalog_cache[cache_key] = (now, list(models))
         _catalog_failures.pop(cache_key, None)
     return models
+
+
+def catalog_items(payload: Any) -> list[dict[str, Any]]:
+    """The models in a ``/v1/models`` reply; raises ``RuntimeError`` when it is not a catalog.
+
+    A catalog is a list of models or an object with that list as ``data``, and it can be empty.
+    ``_catalog_items`` in ``llm_provider`` accepts the same replies.
+    """
+    raw = payload.get("data") if isinstance(payload, dict) else payload
+    if isinstance(raw, list):
+        items = [
+            item
+            for item in raw
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+        ]
+        if items or not raw:
+            return items
+    raise RuntimeError("OpenGateway /models returned an unexpected response shape")
 
 
 def _fetch_models_for_picker() -> list[dict[str, Any]] | None:
